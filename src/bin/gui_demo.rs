@@ -3,7 +3,7 @@
 /// Auto-steps through a realistic x86-64 instruction stream, feeding each
 /// frame through the core analysis pipeline (branch prediction, dictionary
 /// scanning, heatmap accumulation) and rendering the results on the 4-quarter
-/// hex grid workspace.
+/// hex grid workspace or the interactive graph view.
 ///
 /// Run:  cargo run --bin gui_demo
 ///
@@ -11,11 +11,13 @@
 ///   Space     — toggle auto-step
 ///   Right     — single step forward
 ///   R         — reset demo state
+///   G         — toggle graph view
 ///   Esc / Q   — quit
 
 use eframe::egui::{self, Color32, RichText};
 use stave_core::stave_ui::{
-    AxialCoordinate, VisualCellMetrics, WarlockAppWorkspace,
+    AxialCoordinate, GraphEdge, GraphEdgeType, GraphNode, VisualCellMetrics,
+    WarlockAppWorkspace,
 };
 use stave_core::{BranchEvaluator, DictionaryRule, MemoryScanner};
 
@@ -43,7 +45,6 @@ const STREAM: &[(&[u8], &str, &str)] = &[
 ];
 
 /// Hex positions for each instruction — laid out in a visible cluster.
-/// When the stream loops, cells get revisited and their intensity grows.
 const HEX_POS: &[(i32, i32)] = &[
     ( 0,  0), ( 1,  0), ( 2,  0), ( 3,  0), ( 2, -1),
     ( 1, -1), ( 0, -1), (-1, -1), (-1,  0), ( 0,  1),
@@ -68,12 +69,12 @@ struct GuiDemo {
     total_steps: u64,
     branch_log: Vec<(u64, String, String)>,
     dict_log: Vec<(u64, String)>,
+    show_graph: bool,
 }
 
 impl GuiDemo {
     fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         let mut ws = WarlockAppWorkspace::new();
-        // Clear seed data — we'll populate from the instruction stream
         ws.cell_database.clear();
         ws.register_states.clear();
         ws.disassembly_buffer.clear();
@@ -87,6 +88,7 @@ impl GuiDemo {
             total_steps: 0,
             branch_log: Vec::new(),
             dict_log: Vec::new(),
+            show_graph: false,
         }
     }
 
@@ -95,17 +97,18 @@ impl GuiDemo {
         let idx = self.step_index % STREAM.len();
         let (bytes, hex, asm) = STREAM[idx];
         let rip = 0x7FF0 + idx as u64 * 16;
-        // Alternate EFLAGS to exercise conditional / not-taken paths
         let eflags: u32 = match idx % 4 {
-            0 => 0x202, // ZF=1
-            1 => 0x246, // ZF=1, SF=1
-            2 => 0x282, // ZF=0 (je won't be taken)
-            _ => 0x242, // ZF=1, SF=1
+            0 => 0x202,
+            1 => 0x246,
+            2 => 0x282,
+            _ => 0x242,
         };
 
         // --- Branch evaluation ---
         let branch = BranchEvaluator::evaluate_execution_flow(bytes, rip, eflags);
         let branch_str = format!("{:?}", branch);
+        let is_branch = asm.starts_with("j") || asm.starts_with("call") || asm.starts_with("ret");
+        let branch_taken = branch_str.contains("Taken");
 
         // --- Dictionary scan ---
         let dict_hits = MemoryScanner::scan_buffer(
@@ -165,6 +168,74 @@ impl GuiDemo {
             .register_states
             .insert("EFLAGS".to_string(), (eflags as u64, true));
 
+        // --- Populate graph node ---
+        {
+            let g = &mut self.workspace.graph;
+            let prev_idx = g.nodes.len();
+
+            // Parse branch target offset from ASM (e.g. "je +0x10")
+            let branch_target_addr = if is_branch {
+                let parts: Vec<&str> = asm.split_whitespace().collect();
+                parts.last().and_then(|s| {
+                    if s.starts_with('+') {
+                        let hex = s.trim_start_matches('+').trim_start_matches("0x");
+                        u64::from_str_radix(hex, 16).ok()
+                            .map(|off| rip + bytes.len() as u64 + off)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+
+            let node = GraphNode {
+                addr: rip,
+                bytes_hex: hex.trim().to_string(),
+                asm: asm.to_string(),
+                is_branch,
+                branch_target_addr,
+                branch_taken,
+                is_breakpoint: asm.starts_with("je") || asm.starts_with("jne"),
+                hit_count: 1,
+                dict_labels: dict_hits.iter().map(|d| d.label.clone()).collect(),
+                regs: self.workspace
+                    .register_states
+                    .iter()
+                    .map(|(r, (v, m))| (r.clone(), *v, *m))
+                    .collect(),
+            };
+
+            // Fall-through edge from previous node
+            if prev_idx > 0 {
+                g.edges.push(GraphEdge {
+                    from: prev_idx - 1,
+                    to: prev_idx,
+                    edge_type: if g.nodes[prev_idx - 1].is_branch && !branch_taken {
+                        GraphEdgeType::BranchNotTaken
+                    } else {
+                        GraphEdgeType::FallThrough
+                    },
+                });
+
+                // If previous was a taken branch, add branch-taken edge
+                let prev = &g.nodes[prev_idx - 1];
+                if prev.is_branch && prev.branch_taken {
+                    if let Some(tgt_addr) = prev.branch_target_addr {
+                        if let Some(ti) = g.nodes.iter().position(|n| n.addr == tgt_addr) {
+                            g.edges.push(GraphEdge {
+                                from: prev_idx - 1,
+                                to: ti,
+                                edge_type: GraphEdgeType::BranchTaken,
+                            });
+                        }
+                    }
+                }
+            }
+
+            g.nodes.push(node);
+        }
+
         // --- Logging ---
         if !branch_str.contains("NonControlFlow") {
             self.branch_log
@@ -192,35 +263,44 @@ impl GuiDemo {
             ui.horizontal(|ui| {
                 ui.style_mut().visuals.panel_fill = COLOR_BG;
 
-                // Play / Pause
                 let label = if self.auto_step { "Pause" } else { "Play" };
                 if ui.button(label).clicked() {
                     self.auto_step = !self.auto_step;
                 }
 
-                // Single step
                 if ui.button("Step").clicked() {
                     self.do_step();
                 }
 
-                // Speed slider
                 ui.label(RichText::new("Speed:").color(COLOR_DIM));
                 ui.add(egui::Slider::new(&mut self.interval_ms, 50..=1000).suffix("ms"));
 
-                // Reset
                 if ui.button("Reset").clicked() {
                     self.step_index = 0;
                     self.total_steps = 0;
                     self.workspace.cell_database.clear();
                     self.workspace.register_states.clear();
                     self.workspace.disassembly_buffer.clear();
+                    self.workspace.graph.nodes.clear();
+                    self.workspace.graph.edges.clear();
                     self.branch_log.clear();
                     self.dict_log.clear();
                 }
 
                 ui.separator();
 
-                // Status
+                // Graph view toggle
+                let graph_btn = if self.show_graph {
+                    RichText::new("<< Workspace").color(COLOR_NEON)
+                } else {
+                    RichText::new("Graph View >>").color(COLOR_ACCENT)
+                };
+                if ui.button(graph_btn).clicked() {
+                    self.show_graph = !self.show_graph;
+                }
+
+                ui.separator();
+
                 ui.label(
                     RichText::new(format!(
                         "Frame {}  |  Cells {}  |  Dict hits {}",
@@ -257,7 +337,6 @@ impl GuiDemo {
                     .max_height(72.0)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            // Branch log (left half)
                             ui.vertical(|ui| {
                                 for (rip, asm, outcome) in &self.branch_log {
                                     ui.monospace(
@@ -270,7 +349,6 @@ impl GuiDemo {
                                 }
                             });
                             ui.separator();
-                            // Dict log (right half)
                             ui.vertical(|ui| {
                                 for (rip, msg) in &self.dict_log {
                                     ui.monospace(
@@ -314,15 +392,25 @@ impl eframe::App for GuiDemo {
                 self.workspace.cell_database.clear();
                 self.workspace.register_states.clear();
                 self.workspace.disassembly_buffer.clear();
+                self.workspace.graph.nodes.clear();
+                self.workspace.graph.edges.clear();
                 self.branch_log.clear();
                 self.dict_log.clear();
             }
+            if i.key_pressed(egui::Key::G) {
+                self.show_graph = !self.show_graph;
+            }
         });
 
-        // Render: controls (top) → workspace (center) → log (bottom)
+        // Render
         self.render_controls(ctx);
+        self.workspace.graph.active = self.show_graph;
         self.workspace.update_workspace_layout(ctx);
-        self.render_log_panel(ctx);
+
+        // Log panel only in workspace view
+        if !self.show_graph {
+            self.render_log_panel(ctx);
+        }
     }
 }
 
