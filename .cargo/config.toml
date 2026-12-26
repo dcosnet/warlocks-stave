@@ -1,6 +1,2 @@
 [build]
 rustdocflags = ["--document-private-items"]
-
-[target.x86_64-unknown-linux-gnu]
-# Uncomment to enable eBPF during development without sudo:
-# rustflags = ["-C", "link-arg=-lbpf"]

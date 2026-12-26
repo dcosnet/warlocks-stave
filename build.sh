@@ -1,63 +1,37 @@
 #!/usr/bin/env bash
-# ============================================================================
-# WARLOCK'S STAVE PRODUCTION COMPILATION PIPELINE (v7.0)
-# ============================================================================
+# Builds Warlock's Stave.
+#
+#   ./build.sh           library + tools (release)
+#   ./build.sh --ebpf    also compile the eBPF probe and build with
+#                        --features ebpf (needs clang with the BPF target
+#                        and the libbpf headers)
 set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
 
-log_step() { echo -e "\n  [BUILD] $1"; }
-
-log_step "Detecting host environment..."
-if [ -f /etc/arch-release ]; then
-    echo "  Profile: Arch Linux"
-elif [ -f /etc/debian_version ]; then
-    echo "  Profile: Debian/Ubuntu"
-else
-    echo "  Profile: Unknown (proceeding anyway)"
+features=()
+if [[ ${1:-} == --ebpf ]]; then
+    if ! clang -print-targets 2>/dev/null | grep -q bpf; then
+        echo "build.sh: clang with the BPF target is required for --ebpf" >&2
+        exit 1
+    fi
+    if [[ ! -f /usr/include/bpf/bpf_helpers.h ]]; then
+        echo "build.sh: bpf/bpf_helpers.h (libbpf headers) is required for --ebpf" >&2
+        exit 1
+    fi
+    mkdir -p ebpf_bin
+    clang -O2 -g -Wall -target bpf -c ebpf/stave_probe.bpf.c -o ebpf_bin/stave_probe.o
+    echo "eBPF probe: ebpf_bin/stave_probe.o"
+    features=(--features ebpf)
+elif [[ -n ${1:-} ]]; then
+    echo "usage: ./build.sh [--ebpf]" >&2
+    exit 2
 fi
 
-log_step "Validating dependency tooling..."
-cargo check
-
-log_step "Compiling core library (release)..."
-cargo build --release
-
-log_step "Compiling embedded eBPF bytecode..."
-mkdir -p ebpf_bin
-if command -v clang &> /dev/null; then
-    cat << 'EOF' > ebpf_bin/stave_probe.c
-#include <linux/bpf.h>
-#include <bpf/bpf_helpers.h>
-SEC("tracepoint/syscalls/sys_enter_connect")
-int trace_sys_connect(void *ctx) { return 0; }
-char _license[] SEC("license") = "GPL";
-EOF
-    clang -O2 -target bpf -c ebpf_bin/stave_probe.c -o ebpf_bin/stave_probe.o
-    echo "  eBPF binary assembled: ebpf_bin/stave_probe.o"
-else
-    echo "  Warning: clang missing. Creating stub eBPF object..."
-    touch ebpf_bin/stave_probe.o
-fi
-
-if command -v x86_64-w64-mingw32-g++ &> /dev/null; then
-    log_step "Cross-compiling Wine plugin bridge..."
-    x86_64-w64-mingw32-g++ -shared -static -O3 \
-        -o bridges/warlock_bridge.dp64 bridges/stave_stub.cpp -lkernel32
-    echo "  Plugin output: bridges/warlock_bridge.dp64"
-else
-    echo "  Info: MinGW not found. Skipping Wine plugin build."
-fi
-
-log_step "Build complete. Warlock's Stave v7.0 is ready."
-
-# ---------------------------------------------------------------------------
-# Optional post-build steps (do not run automatically)
-# ---------------------------------------------------------------------------
-TARGET_LIB="./target/release/libstave_core.so"
-if [ -f "$TARGET_LIB" ]; then
-    echo ""
-    echo "  Optional: To enable kernel-level eBPF tracing, run:"
-    echo "    sudo setcap cap_net_admin,cap_perfmon+ep $TARGET_LIB"
-    echo ""
-    echo "  This grants the library permission to attach eBPF probe programs."
-    echo "  It is NOT required for FFI, JNI, IPC, or UI-only usage."
+cargo build --release "${features[@]}"
+echo "Library: target/release/libstave_core.so"
+echo "Tools:   target/release/{stave_daemon,ipc_client,gui_demo,environment_check}"
+if (( ${#features[@]} )); then
+    echo
+    echo "Loading the probe needs CAP_BPF and CAP_PERFMON (or root) in the"
+    echo "process that calls LinuxEbpfEngine::spawn_kernel_hooks."
 fi

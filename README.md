@@ -1,179 +1,213 @@
 # Warlock's Stave
 
-A lightweight, zero-allocation reverse engineering telemetry hub written in Rust. The library crate is `stave-core`.
+An execution-trace analysis engine for Linux, written in Rust. The library crate is `stave-core`.
 
-Warlock's Stave compiles to a single dynamic system library (`libstave_core.so`, `stave_core.dll`, `libstave_core.dylib`) that exposes a stateless, C-compatible FFI and JNI interface. It is designed as a permanent analysis engine that communicates via standardized data pipelines, independent of any specific host UI or windowing toolkit.
+A host (debugger, emulator, tracer) hands the engine one execution frame at a time: the instruction bytes at RIP and the EFLAGS value. The engine decodes the instruction, predicts where control goes next, lists what it writes, scans the bytes against pattern rules, accumulates a heatmap of where execution spends its time, and returns all of it as one JSON object. Alongside the frame pipeline it audits the running system: memory permission changes, IPC channel switching, firmware tables and outbound connections (eBPF).
+
+It builds as `libstave_core.so` (C ABI and JNI) and as a Rust library, with an egui workspace and command-line tools.
 
 **License:** [AGPL-3.0-only](LICENSE)
 
 ---
 
-## What It Does
+## The frame report
 
-Warlock's Stave receives raw instruction execution frames from a host debugger or emulator, runs them through an analysis pipeline, and returns structured JSON-Lines telemetry. The host application (a disassembler, a GUI, a headless pipeline) renders the results.
+Every frame, whichever way it arrives (C ABI, JNI, IPC), produces one JSON object:
 
-It handles IPC transport automatically: Unix domain sockets on bare metal, TCP loopback in containers, and named-pipe-to-Unix-socket translation for compatibility-layer environments.
+```json
+{"status":"OK","frame":3,"rip":"0x0000000000007FF6","hex_coords":{"q":246,"r":127},
+ "cell_hits":1,"instruction":"je near 0x800c","length":6,
+ "branch":{"kind":"ConditionMet","target_address":32780},
+ "side_effects":{"written_registers":[],"memory_writes":[],"flags_modified":false},
+ "scope":"global","dictionary_labels":[],"signature_hits":[]}
+```
+
+| Field | Meaning |
+|---|---|
+| `frame` | Frames this engine has ingested |
+| `hex_coords`, `cell_hits` | Heatmap cell of this RIP (its low two bytes) and how often it was hit |
+| `instruction`, `length` | NASM-syntax text and length; `null` / 0 when the bytes do not decode |
+| `branch` | `ConditionMet` / `ConditionNotMet` (Jcc), `Unconditional` (direct jmp/call), `DependsOnRcx` (LOOP, JrCXZ), `Indirect` (register/memory target, ret), `NonControlFlow` |
+| `side_effects` | Registers written (explicit and implicit, e.g. RSP for push, RDX:RAX for mul), memory addresses written when known from the instruction alone (absolute and RIP-relative), whether RFLAGS change |
+| `scope` | Registered function containing RIP, or `global` |
+| `dictionary_labels`, `signature_hits` | Pattern rules found in the bytes |
+
+## Core engine
+
+### Branch evaluator
+
+Decodes with iced-x86 (at most 15 bytes, so a buffer ending at an unmapped page is safe) and evaluates all sixteen Jcc conditions against EFLAGS (CF, PF, ZF, SF, OF) following the Intel SDM table. LOOP/LOOPcc/JrCXZ are reported as `DependsOnRcx` with their target, because EFLAGS alone does not decide them.
+
+### Side-effect prediction
+
+Uses iced-x86's instruction info: every register the instruction writes, memory writes whose address needs no register value, and whether RFLAGS are modified (`mov` leaves them alone, `xor` does not).
+
+### Heatmap and markers
+
+Each frame adds a hit to the cell of its RIP. Cells carry markers the timeline filters use (Alt+L/B/D/N in the engine's filter mask):
+
+| Marker | Set by |
+|---|---|
+| InsideLoop | The engine, when a taken backward branch lands on the cell |
+| BreakpointHit | The host: `set_breakpoint` / `stave_set_breakpoint` |
+| BulkDiskRead, BulkNetworkStream | The host: `record_io` / `stave_record_io`, past 4096 bytes at the cell |
+
+### Pattern scanner and signature rules
+
+A dictionary of byte patterns (HTTP/HTTPS URLs, IsDebuggerPresent, ptrace, the Base64 alphabet, the MZ header) and a signature database (UPX, Petite, VMProtect markers, LoadLibraryA). Hosts register more rules with `SignatureDatabaseEngine::register_rule`. The `ExternalScannerProvider` trait is the interface for YARA, ClamAV or hash-lookup backends; stave-core ships none.
+
+### Scope engine
+
+Hosts register function ranges (`scope.register_function`); each frame reports the function it falls in.
+
+### Section-aware diff
+
+`calculate_section_aware_diff` pairs ELF/PE sections by name, so code that moved with its section still lines up, and compares them in 16-byte rows. Bytes past the end of the shorter section are Deleted (only in A) or Inserted (only in B), and so are sections present on one side only.
+
+### State decay
+
+Register and memory highlights carry a frame counter (120 frames, about 2 s at 60 FPS) and fade when it runs out.
 
 ---
 
-## Core Engine
+## IPC listener
 
-### Branch Prediction (Branch Evaluator)
-
-Decodes x86/x64 instructions via iced-x86 and evaluates conditional branches against the current EFLAGS register before the hardware commits. Supports JE, JNE, JG, JL, JMP, and CALL mnemonics. The decoder enforces a strict 15-byte clamp to prevent out-of-bounds reads on unmapped memory pages.
-
-### Hexagonal Heatmap Timeline
-
-Maps execution flow onto an axial hexagonal grid using f64-precision pixel raycasting. Each hex cell tracks hit count, I/O activity, breakpoint status, and semantic markers (loop, disk, network). The grid supports four filter toggles (Alt+L/B/D/N) to isolate specific activity types.
-
-### Dictionary Scanner & Signature Database
-
-A linear pattern-matching engine with two layers: a built-in hunting dictionary (HTTP/HTTPS URLs, anti-debug APIs, Base64 alphabets, PE headers) and a pluggable signature database designed to accept YARA-compatible and ClamAV-compatible backends via the `ExternalScannerProvider` trait.
-
-### Tri-Tier Scope Engine
-
-Classifies each execution frame at three analytical levels:
-
-- **Global:** Cross-references, export footprints, file entropy.
-- **Local:** Active function block boundaries from symbol tables.
-- **Micro:** Predicted implicit register and memory side-effects before execution.
-
-### Mirror Illusion Diff Engine
-
-Section-aware binary comparison that aligns two files by ELF/PE section boundaries rather than raw byte offsets. This prevents code shifts from compiler changes from shattering the comparison. Operates on 16-byte grid lines with per-byte modified/identical status.
-
-### State Decay System
-
-Mutation highlights (registers flash red, memory bytes flash yellow) carry a configurable TTL counter that decrements each frame. Highlights fade smoothly back to the base theme color, communicating recent changes without permanent visual clutter.
-
-### Self-Assembling IPC
-
-Automatically detects the host environment at startup and selects the best transport:
+The listener is not started by loading the library. A host starts it with `stave_start_ipc_listener` (C), `startIpcListener` (Java) or `HybridIpcOrchestrator::launch` (Rust); `stave_daemon` runs one in the foreground.
 
 | Environment | Transport |
 |---|---|
-| Bare metal (Linux) | Unix domain socket (`/tmp/stave_bridge_ipc.sock`) |
-| Container (Docker, Podman, Kubernetes) | TCP loopback (`127.0.0.1:21860`) with `TCP_NODELAY` |
-| Compatibility layer (Wine, Proton) | Named pipe (mapped to Unix socket by the translation bridge) |
+| Host | Unix socket: `$STAVE_SOCKET`, else `$XDG_RUNTIME_DIR/stave_bridge_ipc.sock`, else `/tmp/stave-<uid>/stave_bridge_ipc.sock` (directory mode 0700, socket 0600) |
+| Container (`/.dockerenv`, `/run/.containerenv`, Kubernetes, or `STAVE_CONTAINER_MODE`) | TCP on 127.0.0.1, port `$STAVE_PORT` or 21860 |
+
+A second listener on a live socket is refused; a stale socket file is replaced; a non-socket file at the path is left alone and reported.
+
+Wire format, client to engine, 31 bytes little-endian per frame:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | rip |
+| 8 | 4 | eflags |
+| 12 | 4 | buffer_len (bytes used, at most 15) |
+| 16 | 15 | instruction bytes |
+
+The engine answers every frame with the frame report as one line of JSON.
 
 ---
 
-## Visualization
+## System auditing
 
-The immediate-mode UI (egui 0.27.0) renders a 4-quarter workspace at a target 60 FPS:
+### Shellcode sentinel
 
-| Quarter | Content |
-|---|---|
-| Top panel | Hexagonal heatmap grid with pixel-raycaster mouse tracking |
-| Q1 (bottom-left) | Disassembly stream from iced-x86 decoding |
-| Q2 (bottom-right) | Register matrix with mutation highlighting + branch prediction outcome |
-| Q3 (bottom-left, below Q1) | Dual-pane hex/ASCII data viewport |
-| Q4 (bottom-right, below Q2) | Telemetry overlay: firmware alerts, IPC evasion status, entropy sparklines |
+Compares successive `/proc/<pid>/maps` snapshots by address overlap, so an `mprotect` that splits a mapping is still caught, and records:
 
-The UI is isolated from the core engine by design. It consumes computed data structures and renders them. The engine has zero dependencies on window layout toolkits.
+- **Execute added to writable memory** (RW- to RWX, or a writable page becoming R-X)
+- **Write added to executable memory** (R-X to RWX)
+- **Execute removed** (RWX to RW-, possibly cleanup after injection)
 
----
+`audit_rwx_memory(pid)` lists anonymous writable+executable regions (anonymous, `[heap]`, `[stack]`).
 
-## Security Analysis
+### IPC channel audit
 
-### Shellcode Sentinel
+`IpcAuditor` samples every readable process: unix sockets, D-Bus connections, TCP sockets and unnamed pipes, from `/proc/<pid>/fd`, `/proc/net/tcp*` and netlink sock_diag (which gives each unix socket's peer, so a client connected to `/run/dbus/system_bus_socket` or `$XDG_RUNTIME_DIR/bus` counts as a D-Bus connection). A process that drops a D-Bus connection while its unnamed pipe count rises is flagged: a switch from a monitored bus to a private channel. `spawn_ipc_sampler` runs the audit in the background and fills `IPC_STATE_MATRIX`, which the workspace shows with a pipe-count sparkline. Without root only your own processes are readable.
 
-Monitors runtime memory segment permissions via `/proc/<pid>/maps`. Detects transitions that indicate shellcode injection:
+`scan_hidden_ipc_channels` lists `/dev/shm` segments with long random-looking names.
 
-- **Execute added to writable page** (RW- to RWX, or R-- to R-X)
-- **Write added to executable page** (R-X to RWX)
-- **Execute removed** (RWX to RW-, possibly post-exploitation cleanup)
+### Firmware
 
-Fires timed alerts that the UI renders as flashing warnings.
+- UEFI variables (efivarfs) under vendor GUIDs outside the known list (UEFI global, image security database, shim, systemd-boot, Microsoft, fwupd, ...).
+- ACPI tables (`/sys/firmware/acpi/tables`) whose signature the ACPI specification neither defines nor reserves, plus any WPBT table (firmware handing the OS an executable to run at boot).
 
-### Polymorphic IPC Evasion Detection
+### eBPF connect() tracing (feature `ebpf`, x86-64)
 
-Audits processes for communication channel switching patterns. A process that drops its standard IPC connection while simultaneously creating unnamed pipes triggers an evasion alert. Includes Shannon entropy analysis for detecting encrypted channel activity.
-
-### Firmware Analysis
-
-Audits UEFI NVRAM variables for entries not belonging to known firmware vendors, and examines ACPI table entries for non-standard tables that could indicate bootkit persistence.
-
-### Kernel Telemetry
-
-- **Linux:** eBPF kprobe on `sys_enter_connect` via aya, capturing outbound connection events with PID and network namespace.
-- **Windows:** Real-time ETW trace session for system event telemetry.
+`ebpf/stave_probe.bpf.c` attaches to the raw tracepoint `sys_enter`, keeps `connect(2)` calls and reports pid, tid, uid, command, address family and the IPv4/IPv6 destination. Raw tracepoints need neither tracefs nor debugfs. `LinuxEbpfEngine::spawn_kernel_hooks(callback)` loads it and calls back per event until the returned handle is dropped. Loading needs CAP_BPF and CAP_PERFMON (or root) in the process that calls it.
 
 ---
 
-## Plugin System
+## Workspace UI
 
-Warlock's Stave is not locked into a single frontend. Three integration paths are provided:
+`stave_ui::WarlockAppWorkspace` (egui 0.27) renders the heatmap as a crow grid, the disassembly stream, the register matrix with change highlighting, a hex view of the hovered cell, the firmware and IPC audit results, and an interactive graph view (pan, zoom, branch edges, per-node register HUD). It starts empty; the host fills it.
 
-### C/C++ FFI (x64dbg / Wine)
+`gui_demo` traces a small counting loop through the real pipeline: a minimal register emulator supplies register values and EFLAGS, `ingest_frame` decides the branches, and the next RIP is the predicted one.
 
-A compiled plugin DLL (`warlock_bridge.dp64`) that hooks the debugger's step event callback, captures the current instruction context, and forwards it to the IPC daemon over a named pipe. See `bridges/stave_stub.cpp`.
+---
 
-### JNI (Java-based disassemblers)
+## Integration
 
-A Java class (`WarlockStaveBridge`) that allocates a DirectByteBuffer, passes it to the native library with zero-copy overhead, and receives JSON telemetry in return. See `bridges/WarlockStaveBridge.java`.
-
-### Direct Library Link
-
-Any application that can call C FFI functions can link against `libstave_core` directly. The public API consists of four functions:
+### C ABI
 
 ```c
-void* initialize_warlock_stave();
-const char* stave_ingest_frame(void* ctx, const uint8_t* buf, size_t len, uint64_t rip, uint32_t eflags);
-void free_stave_string(const char* str);
-void destroy_warlock_stave(void* ctx);
+void* initialize_warlock_stave(void);
+int   stave_start_ipc_listener(void* ctx);           /* 0 ok, -2 running, -3 bind failed */
+const char* stave_ingest_frame(void* ctx, const uint8_t* buf, size_t len,
+                               uint64_t rip, uint32_t eflags);
+int   stave_record_io(void* ctx, uint64_t rip, int kind /* 0 disk, 1 network */, uint64_t bytes);
+int   stave_set_breakpoint(void* ctx, uint64_t rip, int enabled);
+void  free_stave_string(const char* str);
+void  destroy_warlock_stave(void* ctx);
 ```
 
-Run `cargo doc --open` for full rustdoc with safety documentation.
+`demo.c` loads the library with dlopen and walks through these calls.
+
+### JNI
+
+`bridges/WarlockStaveBridge.java` (package `org.stave`) wraps the native methods `initializeWarlockStave`, `startIpcListener`, `staveIngestFrame` and `destroyWarlockStave`. Reports go to the `Consumer<String>` given to the constructor. Run the JVM with `-Djava.library.path=target/release` and, on current JDKs, `--enable-native-access=ALL-UNNAMED`.
+
+### Rust
+
+```rust
+let mut engine = stave_core::HexHeatmapEngine::new();
+let report = engine.ingest_frame(&[0x74, 0x05], 0x1000, 0x246);
+println!("{}", report.to_json());
+```
+
+`cargo doc --open` has the full API with safety notes.
 
 ---
 
-## Future Work
+## Tools
 
-- Hotkey-driven action HUD (F1-F10, Alt+L/B/D/N, Ctrl+G/T/Z) — currently documented but not wired to the egui event loop.
-- Struct overlay parser for casting C-style struct definitions onto the hex viewport.
-- Inline micro-assembler for patching opcodes directly from the UI.
-- External scanner provider implementations (YARA-rust, ClamAV FFI).
-- IPC response channel (currently sends structured analysis back to the host but the response path needs architecture decisions).
-- Render-loop caching for firmware/IPC telemetry queries (currently queried every frame).
-- macOS Endpoint Security Framework consumer.
+| Binary | Purpose |
+|---|---|
+| `stave_daemon` | IPC listener in the foreground; prints each report (`--tcp PORT`, `--socket PATH`) |
+| `ipc_client` | Sends a short instruction sequence to a running daemon and prints the replies |
+| `gui_demo` | Workspace demo (Space play/pause, Right step, R reset, G graph view, Esc/Q quit) |
+| `environment_check` | Checks rustc, clang's BPF target, libbpf headers, procfs, sock_diag |
 
 ---
 
-## Project Structure
+## Future work
+
+- Debugger-style hotkeys in the workspace (go to address, pattern search, step into/over, follow pointer).
+- Struct overlay parser for casting C struct definitions onto the hex view.
+- Inline micro-assembler for patching opcodes from the UI.
+- ExternalScannerProvider implementations (YARA, ClamAV).
+
+---
+
+## Project structure
 
 ```
-stave-core/
+warlocks-stave/
 ├── Cargo.toml
-├── build.sh
-├── LICENSE
-├── README.md
-├── QuickStart.md
-├── THIRD_PARTY_NOTICES.md
-├── .gitignore
-├── .editorconfig
-├── .cargo/
-│   └── config.toml
-├── src/
-│   ├── lib.rs                          # Core engine, FFI, JNI, all analysis modules
-│   ├── ebpf.rs                         # Linux eBPF kernel tracing (aya)
-│   ├── windows_etw.rs                  # Windows ETW telemetry
-│   ├── polymorphic_ipc.rs              # IPC evasion detection, Shannon entropy
-│   ├── firmware.rs                     # UEFI NVRAM & ACPI table analysis
-│   ├── stave_ui.rs                     # egui 4-quarter workspace
-│   └── bin/
-│       ├── environment_check.rs        # Pre-flight dependency validator
-│       └── simulate_evasion_telemetry.rs  # IPC evasion simulation test
-├── bridges/
-│   ├── stave_stub.cpp                  # C++ plugin for x64dbg/Wine
-│   └── WarlockStaveBridge.java         # JNI bridge for Java-based hosts
-└── ebpf_bin/                           # Compiled eBPF bytecode (generated by build.sh)
+├── build.sh                         # release build; --ebpf adds the probe
+├── demo.c                           # C ABI walkthrough
+├── LICENSE  README.md  QuickStart.md  CHANGELOG.md  THIRD_PARTY_NOTICES.md
+├── assets/crow.png                  # heatmap marker (crow.webp: source art)
+├── bridges/WarlockStaveBridge.java  # JNI wrapper
+├── ebpf/stave_probe.bpf.c           # eBPF probe source (built into ebpf_bin/)
+└── src/
+    ├── lib.rs                       # engine, IPC listener, C ABI, JNI
+    ├── ebpf.rs                      # probe loader and event decoding
+    ├── polymorphic_ipc.rs           # IPC audit, RWX memory, /dev/shm
+    ├── firmware.rs                  # UEFI variables, ACPI tables
+    ├── stave_ui.rs                  # egui workspace and graph view
+    └── bin/                         # stave_daemon, ipc_client, gui_demo, environment_check
 ```
 
 ---
 
-## Legal Notices
+## Legal notices
 
 Warlock's Stave is released under the GNU Affero General Public License v3.0 only. See [LICENSE](LICENSE) for the full text.
 
-Certain product names mentioned in documentation and code comments are trademarks of their respective owners. These references are made for descriptive and compatibility purposes only and do not imply endorsement, sponsorship, or affiliation. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for details.
+Product names in the documentation and code are trademarks of their owners, used to describe compatibility only. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

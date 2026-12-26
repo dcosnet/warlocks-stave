@@ -1,62 +1,64 @@
 package org.stave;
 
 import java.nio.ByteBuffer;
+import java.util.function.Consumer;
 
 /**
- * Forms the native memory pipeline within a Java-based disassembler host.
- * Manages execution events from an emulator or debug interface
- * and passes raw byte arrays down to the compiled stave-core library
- * with zero-copy overhead via DirectByteBuffer.
+ * Java side of the stave-core JNI interface, for Java-based disassemblers
+ * and emulators. Each step event's bytes go to the native engine through a
+ * direct ByteBuffer; the JSON report comes back as a String and is handed
+ * to the listener given at construction.
+ *
+ * Load path: the JVM finds libstave_core.so through java.library.path,
+ * e.g. -Djava.library.path=target/release. Current JDKs also want
+ * --enable-native-access=ALL-UNNAMED for System.loadLibrary.
  */
-public class WarlockStaveBridge {
+public class WarlockStaveBridge implements AutoCloseable {
     private long nativeContextHandle = 0;
+    private final Consumer<String> listener;
 
     static {
-        // Loads the native library (libstave_core.so / stave_core.dll)
         System.loadLibrary("stave_core");
     }
 
     private native long initializeWarlockStave();
-    private native String staveIngestGhidraFrame(
-        long contextPtr, ByteBuffer buffer, long rip, int eflags
-    );
+    private native int startIpcListener(long contextPtr);
+    private native String staveIngestFrame(long contextPtr, ByteBuffer buffer, long rip, int eflags);
     private native void destroyWarlockStave(long contextPtr);
 
-    public void initializeComponent() {
+    /** @param listener receives the JSON report of every frame */
+    public WarlockStaveBridge(Consumer<String> listener) {
+        this.listener = listener;
         this.nativeContextHandle = initializeWarlockStave();
     }
 
-    public synchronized void processEmulatorStepEvent(
-        long executionRip,
-        byte[] memoryPageFrame,
-        int registerEflags
-    ) {
-        if (this.nativeContextHandle == 0) return;
-
-        ByteBuffer directBuffer =
-            ByteBuffer.allocateDirect(memoryPageFrame.length);
-        directBuffer.put(memoryPageFrame);
-        directBuffer.flip();
-
-        String telemetryJsonOutput = staveIngestGhidraFrame(
-            this.nativeContextHandle,
-            directBuffer,
-            executionRip,
-            registerEflags
-        );
-
-        dispatchToWorkspace(telemetryJsonOutput);
+    /**
+     * Starts the engine's IPC listener so other tools can send frames too.
+     * @return 0 on success, -2 if already running, -3 if binding failed
+     */
+    public synchronized int startIpcListener() {
+        if (nativeContextHandle == 0) return -1;
+        return startIpcListener(nativeContextHandle);
     }
 
-    private void dispatchToWorkspace(String jsonStateFrame) {
-        // Enqueues the serialized tracking snapshot onto
-        // the main UI event stream for rendering.
+    /**
+     * Sends one execution frame to the engine.
+     * @return the JSON report, or null after close()
+     */
+    public synchronized String processStep(long rip, byte[] memory, int eflags) {
+        if (nativeContextHandle == 0 || memory.length == 0) return null;
+        ByteBuffer direct = ByteBuffer.allocateDirect(memory.length);
+        direct.put(memory).flip();
+        String report = staveIngestFrame(nativeContextHandle, direct, rip, eflags);
+        if (listener != null && report != null) listener.accept(report);
+        return report;
     }
 
-    public void terminateComponent() {
-        if (this.nativeContextHandle != 0) {
-            destroyWarlockStave(this.nativeContextHandle);
-            this.nativeContextHandle = 0;
+    @Override
+    public synchronized void close() {
+        if (nativeContextHandle != 0) {
+            destroyWarlockStave(nativeContextHandle);
+            nativeContextHandle = 0;
         }
     }
 }

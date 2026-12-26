@@ -1,64 +1,67 @@
 # Quick Start
 
-## Prerequisites
+## Requirements
 
-| Component | Debian/Ubuntu | Arch Linux | Purpose |
-|---|---|---|---|
-| Rust toolchain | `rustup` | `rustup` | Core compilation |
-| LLVM / Clang | `clang`, `llvm` | `clang`, `llvm` | eBPF bytecode compilation |
-| MinGW-w64 | `g++-mingw-w64-x86-64` | `mingw-w64-gcc` | Wine plugin cross-compilation |
-| libcap | `libcap2-bin` | `libcap` | Capability management |
-| X11/Wayland | `libx11-dev`, `libwayland-dev` | `libx11`, `wayland` | egui rendering backend |
+| Component | Needed for |
+|---|---|
+| Rust 1.82 or newer | Everything |
+| X11 or Wayland client libraries | `gui_demo` (egui) |
+| clang with the BPF target, libbpf headers | Only the `ebpf` feature |
+| A JDK | Only the JNI bridge |
 
 ## Build
 
 ```bash
-git clone https://github.com/warlock-architecture/stave-core.git
-cd stave-core
-cargo run --bin environment_check    # Verify tooling
-chmod +x build.sh
-./build.sh                           # Compile everything
+git clone https://github.com/dcosnet/warlocks-stave.git
+cd warlocks-stave
+cargo run --bin environment_check    # what is there, what is missing
+./build.sh                           # release library and tools
+./build.sh --ebpf                    # the same, plus the eBPF probe
 ```
 
-## Optional: Enable Kernel Tracing
+## Try it
 
-The eBPF probe requires elevated permissions. This step is **not** required for FFI, JNI, IPC, or UI-only usage:
+Two terminals:
 
 ```bash
-sudo setcap cap_net_admin,cap_perfmon+ep ./target/release/libstave_core.so
+# 1: the engine, listening on $XDG_RUNTIME_DIR/stave_bridge_ipc.sock
+./target/release/stave_daemon
+
+# 2: send it a few frames; each reply is one JSON line
+./target/release/ipc_client
 ```
 
-## Verify
-
-Open two terminals:
+The C ABI without IPC:
 
 ```bash
-# Terminal 1: Start the engine (your host application loads libstave_core)
-cargo run --bin simulate_evasion_telemetry
-
-# Terminal 2: Run the evasion simulator
-cargo run --bin simulate_evasion_telemetry
+gcc -o demo demo.c -ldl && ./demo
 ```
 
-## Hotkey Reference
+The workspace:
+
+```bash
+./target/release/gui_demo
+```
 
 | Key | Action |
 |---|---|
-| F1 | Help overlay |
-| F2 | Load target binary / attach to PID |
-| F3 | Inline micro-assembler (patch opcodes) |
-| F4 | Cycle Q3 view mode (hex / assembly / headers) |
-| F5 | Go to address / symbol |
-| F6 | Search byte pattern or string |
-| F7 | Step into (trace into CALL targets) |
-| F8 | Step over (execute loops at native speed) |
-| Alt+L | Toggle loop filter on hex grid |
-| Alt+B | Toggle breakpoint filter on hex grid |
-| Alt+D | Toggle disk I/O filter on hex grid |
-| Alt+N | Toggle network I/O filter on hex grid |
-| Ctrl+G | Follow pointer address in data viewport |
-| Ctrl+T | Cast struct overlay onto hex view |
-| Ctrl+Z | Undo last patch |
-| F10 | Exit and flush telemetry |
+| Space | Play / pause |
+| Right | One step |
+| R | Reset |
+| G | Graph view |
+| Esc, Q | Quit |
 
-> **Note:** Hotkeys are documented but not yet wired to the egui event loop. This is a planned feature.
+## eBPF connect() tracing
+
+Build with `./build.sh --ebpf`. Loading the probe needs CAP_BPF and CAP_PERFMON (or root) in the process that calls `LinuxEbpfEngine::spawn_kernel_hooks`; capabilities belong on that executable, not on the shared library:
+
+```bash
+sudo setcap cap_bpf,cap_perfmon+ep ./your-host-binary
+```
+
+The live test runs the probe for real (as root):
+
+```bash
+cargo test --features ebpf --lib --no-run      # prints the test binary path
+sudo <test-binary> --ignored live_probe_sees_a_connect
+```

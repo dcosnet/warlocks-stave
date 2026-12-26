@@ -1,63 +1,83 @@
 // ============================================================================
-// WARLOCK'S STAVE: PRODUCTION CORE IMPLEMENTATION (v7.0)
+// WARLOCK'S STAVE: core library (stave-core)
 // ============================================================================
 //
-// This is the monolithic core library for Warlock's Stave.
-// Submodules are split into separate files and declared below.
+// A host (debugger, emulator, tracer) hands the engine one execution frame
+// at a time: the instruction bytes at RIP and the EFLAGS value. The engine
+// decodes the instruction, predicts the branch outcome and side effects,
+// scans the bytes against pattern rules, accumulates the heatmap and
+// returns the result as one JSON object.
 //
-// Architecture: stateless FFI/JNI boundary -> Arc<Mutex<HexHeatmapEngine>>
-// Design: Unix Philosophy — engine is permanent, UI is disposable.
+// Entry points: the Rust API (HexHeatmapEngine::ingest_frame), the C ABI
+// (initialize_warlock_stave / stave_ingest_frame / ...), JNI
+// (org.stave.WarlockStaveBridge) and the IPC listener
+// (HybridIpcOrchestrator), which a host starts explicitly.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::os::raw::c_char;
-use std::ffi::{CString, CStr};
-use std::net::TcpListener;
-use std::io::Read;
-use std::sync::{Arc, Mutex};
+use std::ffi::CString;
+use std::io::{ErrorKind, Read, Write};
+use std::os::raw::{c_char, c_int};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
-// Submodule declarations — each file is an independent module.
 pub mod ebpf;
-pub mod windows_etw;
-pub mod polymorphic_ipc;
 pub mod firmware;
+pub mod polymorphic_ipc;
 pub mod stave_ui;
 
-use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic};
-use jni::JNIEnv;
-use jni::objects::{JClass, JObject};
-use jni::sys::{jlong, jint, jstring};
 use async_trait::async_trait;
+use iced_x86::{
+    ConditionCode, Decoder, DecoderOptions, FlowControl, Formatter, Instruction,
+    InstructionInfoFactory, NasmFormatter, OpAccess, OpKind, Register,
+};
+use jni::objects::{JByteBuffer, JObject};
+use jni::sys::{jint, jlong, jstring};
+use jni::JNIEnv;
+use serde::Serialize;
 
-// Re-export types needed by other modules and the UI layer.
-pub use ebpf::{KernelTraceEvent, LinuxEbpfEngine};
-pub use windows_etw::WindowsEtwEngine;
-pub use polymorphic_ipc::*;
+pub use ebpf::{EbpfHandle, KernelTraceEvent, LinuxEbpfEngine};
 pub use firmware::HardwareFirmwareAnalyzer;
+pub use polymorphic_ipc::*;
 
 // ---------------------------------------------------------------------------
-// Global Constants
+// Constants
 // ---------------------------------------------------------------------------
 
-/// Square root of 3, pre-computed to f64 precision. Used by the hexagonal
-/// pixel-raycaster to avoid calling .sqrt() on every frame tick.
-pub const SQRT_3: f64 = 1.7320508075688772;
+/// Square root of 3, used by the hexagonal pixel-raycaster.
+pub const SQRT_3: f64 = 1.732_050_807_568_877_2;
 
-/// Static FFI error string allocated in the data segment. Returned on
-/// error paths to prevent host memory leaks when C++ or Java callers
-/// forget to invoke the cleanup handler on error branches.
+/// Longest x86 instruction; the decoder never reads past it.
+pub const MAX_INSTRUCTION_LEN: usize = 15;
+
+/// Returned on error paths of the C ABI. It lives in the data segment, so a
+/// host that forgets to free it leaks nothing; free_stave_string ignores it.
 const STATIC_FFI_ERROR: &str =
     "{\"status\":\"ERROR\",\"message\":\"Invalid null parameters passed to core\"}\0";
 
+/// Bytes of disk or network I/O at one cell that mark it as bulk I/O.
+pub const BULK_IO_THRESHOLD: u64 = 4096;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 // ============================================================================
-// VECTOR HEX TIMELINE & PIXEL-RAYCASTER
+// HEX HEATMAP & PIXEL-RAYCASTER
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct HexCoordinate {
     pub q: i32,
     pub r: i32,
+}
+
+impl HexCoordinate {
+    /// Cell of an instruction address: the low two bytes of RIP.
+    pub fn for_rip(rip: u64) -> Self {
+        Self { q: (rip & 0xFF) as i32, r: ((rip >> 8) & 0xFF) as i32 }
+    }
 }
 
 pub struct FractionalHex {
@@ -66,10 +86,10 @@ pub struct FractionalHex {
     pub s: f64,
 }
 
-/// Semantic markers attached to hex cells to classify execution activity.
-/// Used for timeline filtering via Alt+L/B/D/N.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Markers attached to cells; the timeline filters (Alt+L/B/D/N) use them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum TimelineSemanticMarker {
+    /// Reached again through a backward branch.
     InsideLoop,
     BreakpointHit,
     ModuleLoaded,
@@ -77,45 +97,161 @@ pub enum TimelineSemanticMarker {
     BulkNetworkStream,
 }
 
-/// Comprehensive cell state for a single hexagonal grid cell.
+/// I/O reported by the host for the instruction at a given RIP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IoKind {
+    Disk,
+    Network,
+}
+
+/// State of one hexagonal cell.
 pub struct HexCellState {
     pub coordinate: HexCoordinate,
+    /// RIP of every frame that landed in this cell.
     pub associated_ticks: Vec<u64>,
     pub total_disk_bytes: u64,
+    /// Instruction bytes ingested at this cell.
     pub total_mem_bytes: u64,
     pub total_net_bytes: u64,
     pub has_breakpoint: bool,
     pub markers: HashSet<TimelineSemanticMarker>,
 }
 
-/// Central analysis engine. Thread-safe via Arc<Mutex<>> wrapping.
-/// Owns the heatmap grid, dictionary scanner, and signature database.
+impl HexCellState {
+    fn new(coordinate: HexCoordinate) -> Self {
+        Self {
+            coordinate,
+            associated_ticks: Vec::new(),
+            total_disk_bytes: 0,
+            total_mem_bytes: 0,
+            total_net_bytes: 0,
+            has_breakpoint: false,
+            markers: HashSet::new(),
+        }
+    }
+}
+
+/// Central analysis engine; shared as Arc<Mutex<HexHeatmapEngine>>.
 pub struct HexHeatmapEngine {
     pub cell_matrix: HashMap<HexCoordinate, HexCellState>,
     pub max_intensity_found: u64,
+    pub frames_ingested: u64,
     pub hunting_dictionary: Vec<DictionaryRule>,
     pub signature_db: SignatureDatabaseEngine,
+    pub scope: ScopeEngine,
     pub active_filter_mask: u8,
+    /// Target of the last taken backward branch, to spot loop bodies.
+    loop_target: Option<u64>,
+}
+
+impl Default for HexHeatmapEngine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl HexHeatmapEngine {
     pub fn new() -> Self {
-        let engine = Self {
+        let mut signature_db = SignatureDatabaseEngine::new();
+        signature_db.load_default_heuristics();
+        Self {
             cell_matrix: HashMap::new(),
             max_intensity_found: 0,
+            frames_ingested: 0,
             hunting_dictionary: DictionaryRule::get_default_hunting_library(),
-            signature_db: {
-                let mut db = SignatureDatabaseEngine::new();
-                db.load_default_heuristics();
-                db
-            },
+            signature_db,
+            scope: ScopeEngine::new(),
             active_filter_mask: 0x00,
-        };
-        engine
+            loop_target: None,
+        }
     }
 
-    /// Converts absolute mouse screen pixels to axial hex coordinates.
-    /// Uses f64 for perfect floating-point coordinate stability.
+    fn cell_mut(&mut self, rip: u64) -> &mut HexCellState {
+        let coord = HexCoordinate::for_rip(rip);
+        self.cell_matrix.entry(coord).or_insert_with(|| HexCellState::new(coord))
+    }
+
+    /// Runs one execution frame through the pipeline and returns its report.
+    /// Only the first 15 bytes are decoded; all of `bytes` is pattern-scanned.
+    pub fn ingest_frame(&mut self, bytes: &[u8], rip: u64, eflags: u32) -> FrameReport {
+        self.frames_ingested += 1;
+        let decoded = decode_one(bytes, rip);
+        let branch = BranchEvaluator::evaluate_execution_flow(bytes, rip, eflags);
+        let side_effects = self.scope.predict_side_effects(bytes, rip);
+        self.scope.update_scope_for_rip(rip);
+
+        let entering_loop = self.loop_target == Some(rip);
+        let cell = self.cell_mut(rip);
+        cell.associated_ticks.push(rip);
+        cell.total_mem_bytes += bytes.len() as u64;
+        if entering_loop {
+            cell.markers.insert(TimelineSemanticMarker::InsideLoop);
+        }
+        let hits = cell.associated_ticks.len() as u64;
+        let coordinate = cell.coordinate;
+        self.max_intensity_found = self.max_intensity_found.max(hits);
+
+        self.loop_target = match branch {
+            BranchOutcome::ConditionMet { target_address }
+            | BranchOutcome::Unconditional { target_address }
+                if target_address <= rip =>
+            {
+                Some(target_address)
+            }
+            _ => None,
+        };
+
+        let dictionary_labels = MemoryScanner::scan_buffer(bytes, &self.hunting_dictionary)
+            .into_iter()
+            .map(|m| m.label)
+            .collect::<Vec<_>>();
+        let signature_hits = self.signature_db.evaluate_buffer(bytes);
+
+        FrameReport {
+            status: "OK",
+            frame: self.frames_ingested,
+            rip: format!("{rip:#018X}"),
+            hex_coords: coordinate,
+            cell_hits: hits,
+            instruction: decoded.as_ref().map(|d| d.text.clone()),
+            length: decoded.as_ref().map(|d| d.length).unwrap_or(0),
+            branch,
+            side_effects,
+            scope: match &self.scope.current_tier {
+                ScopeTier::Local { function_name, .. } => function_name.clone(),
+                _ => "global".to_string(),
+            },
+            dictionary_labels,
+            signature_hits,
+        }
+    }
+
+    /// Records host-observed I/O for the instruction at `rip`; cells past
+    /// BULK_IO_THRESHOLD bytes get the bulk-I/O marker.
+    pub fn record_io(&mut self, rip: u64, kind: IoKind, bytes: u64) {
+        let cell = self.cell_mut(rip);
+        let (total, marker) = match kind {
+            IoKind::Disk => (&mut cell.total_disk_bytes, TimelineSemanticMarker::BulkDiskRead),
+            IoKind::Network => (&mut cell.total_net_bytes, TimelineSemanticMarker::BulkNetworkStream),
+        };
+        *total += bytes;
+        if *total >= BULK_IO_THRESHOLD {
+            cell.markers.insert(marker);
+        }
+    }
+
+    /// Sets or clears the breakpoint flag of the cell holding `rip`.
+    pub fn set_breakpoint(&mut self, rip: u64, enabled: bool) {
+        let cell = self.cell_mut(rip);
+        cell.has_breakpoint = enabled;
+        if enabled {
+            cell.markers.insert(TimelineSemanticMarker::BreakpointHit);
+        } else {
+            cell.markers.remove(&TimelineSemanticMarker::BreakpointHit);
+        }
+    }
+
+    /// Converts screen pixels to axial hex coordinates (f64 math).
     pub fn pixel_to_axial(
         &self,
         px: f32,
@@ -132,11 +268,7 @@ impl HexHeatmapEngine {
         let frac_r = (-1.0 / 3.0 * lx + SQRT_3 / 3.0 * ly) / r_val;
         let frac_s = -frac_q - frac_r;
 
-        self.round_to_nearest_hex(FractionalHex {
-            q: frac_q,
-            r: frac_r,
-            s: frac_s,
-        })
+        self.round_to_nearest_hex(FractionalHex { q: frac_q, r: frac_r, s: frac_s })
     }
 
     fn round_to_nearest_hex(&self, frac: FractionalHex) -> HexCoordinate {
@@ -157,132 +289,172 @@ impl HexHeatmapEngine {
         HexCoordinate { q, r }
     }
 
-    /// Determines if an execution cell should paint based on dashboard
-    /// filtering toggles (Alt+L / Alt+B / Alt+D / Alt+N).
+    /// Whether a cell passes the active filters (Alt+L / B / D / N).
     pub fn is_cell_visible(&self, cell: &HexCellState) -> bool {
-        if (self.active_filter_mask & 0b0000_0001) != 0
-            && !cell.markers.contains(&TimelineSemanticMarker::InsideLoop)
-        {
-            return false;
-        }
-        if (self.active_filter_mask & 0b0000_0010) != 0
-            && !cell.markers.contains(&TimelineSemanticMarker::BreakpointHit)
-        {
-            return false;
-        }
-        if (self.active_filter_mask & 0b0000_0100) != 0
-            && !cell.markers.contains(&TimelineSemanticMarker::BulkDiskRead)
-        {
-            return false;
-        }
-        if (self.active_filter_mask & 0b0000_1000) != 0
-            && !cell.markers.contains(&TimelineSemanticMarker::BulkNetworkStream)
-        {
-            return false;
-        }
-        true
+        const FILTERS: [(u8, TimelineSemanticMarker); 4] = [
+            (0b0001, TimelineSemanticMarker::InsideLoop),
+            (0b0010, TimelineSemanticMarker::BreakpointHit),
+            (0b0100, TimelineSemanticMarker::BulkDiskRead),
+            (0b1000, TimelineSemanticMarker::BulkNetworkStream),
+        ];
+        FILTERS
+            .iter()
+            .all(|(bit, marker)| self.active_filter_mask & bit == 0 || cell.markers.contains(marker))
     }
 }
 
+/// Result of one frame, serialised as the JSON the C ABI, JNI and IPC
+/// clients receive.
+#[derive(Debug, Clone, Serialize)]
+pub struct FrameReport {
+    pub status: &'static str,
+    pub frame: u64,
+    pub rip: String,
+    pub hex_coords: HexCoordinate,
+    pub cell_hits: u64,
+    /// NASM-syntax text, or null when the bytes do not decode.
+    pub instruction: Option<String>,
+    pub length: usize,
+    pub branch: BranchOutcome,
+    pub side_effects: MicroSideEffect,
+    /// Registered function containing RIP, or "global".
+    pub scope: String,
+    pub dictionary_labels: Vec<String>,
+    pub signature_hits: Vec<String>,
+}
+
+impl FrameReport {
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|e| {
+            format!("{{\"status\":\"ERROR\",\"message\":\"{}\"}}", e.to_string().replace('"', "'"))
+        })
+    }
+}
+
+/// One decoded instruction: its length and NASM text.
+pub struct DecodedInstruction {
+    pub length: usize,
+    pub text: String,
+}
+
+/// Decodes the first instruction of `bytes` at `rip` (64-bit mode).
+pub fn decode_one(bytes: &[u8], rip: u64) -> Option<DecodedInstruction> {
+    let instruction = decode_instruction(bytes, rip)?;
+    let mut formatter = NasmFormatter::new();
+    let o = formatter.options_mut();
+    o.set_hex_prefix("0x");
+    o.set_hex_suffix("");
+    o.set_uppercase_hex(false);
+    o.set_leading_zeros(false);
+    o.set_branch_leading_zeros(false);
+    o.set_space_after_operand_separator(true);
+    let mut text = String::new();
+    formatter.format(&instruction, &mut text);
+    Some(DecodedInstruction { length: instruction.len(), text })
+}
+
+fn decode_instruction(bytes: &[u8], rip: u64) -> Option<Instruction> {
+    let window = &bytes[..bytes.len().min(MAX_INSTRUCTION_LEN)];
+    if window.is_empty() {
+        return None;
+    }
+    let mut decoder = Decoder::with_ip(64, window, rip, DecoderOptions::NONE);
+    let mut instruction = Instruction::default();
+    decoder.decode_out(&mut instruction);
+    (!instruction.is_invalid()).then_some(instruction)
+}
 
 // ============================================================================
-// PREDICTIVE BRANCH EVALUATOR ENGINE
+// BRANCH EVALUATOR
 // ============================================================================
 
-/// Standalone, zero-allocation processing pipeline driven by iced-x86.
-/// Decodes the current opcode segment and checks processor conditional
-/// registers to predict instruction outcomes before hardware commits.
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Predicted control flow of one instruction under the given EFLAGS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind")]
 pub enum BranchOutcome {
     ConditionMet { target_address: u64 },
     ConditionNotMet,
     Unconditional { target_address: u64 },
+    /// LOOP / LOOPcc / JrCXZ: the outcome depends on RCX, not EFLAGS alone.
+    DependsOnRcx { target_address: u64 },
+    /// Target comes from a register or memory (indirect jmp/call, ret).
+    Indirect,
     NonControlFlow,
+}
+
+/// EFLAGS bits used by condition codes.
+const CF: u32 = 1 << 0;
+const PF: u32 = 1 << 2;
+const ZF: u32 = 1 << 6;
+const SF: u32 = 1 << 7;
+const OF: u32 = 1 << 11;
+
+/// Whether condition code `cc` holds for `eflags` (Intel SDM, Jcc table).
+pub fn condition_holds(cc: ConditionCode, eflags: u32) -> bool {
+    let set = |bit: u32| eflags & bit != 0;
+    match cc {
+        ConditionCode::None => true,
+        ConditionCode::o => set(OF),
+        ConditionCode::no => !set(OF),
+        ConditionCode::b => set(CF),
+        ConditionCode::ae => !set(CF),
+        ConditionCode::e => set(ZF),
+        ConditionCode::ne => !set(ZF),
+        ConditionCode::be => set(CF) || set(ZF),
+        ConditionCode::a => !set(CF) && !set(ZF),
+        ConditionCode::s => set(SF),
+        ConditionCode::ns => !set(SF),
+        ConditionCode::p => set(PF),
+        ConditionCode::np => !set(PF),
+        ConditionCode::l => set(SF) != set(OF),
+        ConditionCode::ge => set(SF) == set(OF),
+        ConditionCode::le => set(ZF) || set(SF) != set(OF),
+        ConditionCode::g => !set(ZF) && set(SF) == set(OF),
+    }
 }
 
 pub struct BranchEvaluator;
 
 impl BranchEvaluator {
-    /// Evaluates execution flow for the instruction at `rip` with
-    /// the given `eflags`. Enforces strict 15-byte decoder bounds
-    /// to prevent reading unmapped memory pages.
-    pub fn evaluate_execution_flow(
-        bytes: &[u8],
-        rip: u64,
-        eflags: u32,
-    ) -> BranchOutcome {
-        let max_safe_length = std::cmp::min(bytes.len(), 15);
-        if max_safe_length == 0 {
+    /// Predicts the control flow of the instruction at `rip`. Decodes at
+    /// most 15 bytes, so a short buffer at the end of a page is safe.
+    pub fn evaluate_execution_flow(bytes: &[u8], rip: u64, eflags: u32) -> BranchOutcome {
+        let Some(instruction) = decode_instruction(bytes, rip) else {
             return BranchOutcome::NonControlFlow;
-        }
-        let safe_decoding_slice = &bytes[0..max_safe_length];
-
-        let mut decoder =
-            Decoder::with_ip(64, safe_decoding_slice, rip, DecoderOptions::NONE);
-        let mut instruction = Instruction::default();
-        decoder.decode_out(&mut instruction);
-
-        if instruction.is_invalid() {
-            return BranchOutcome::NonControlFlow;
-        }
-
-        let zf = (eflags & (1 << 6)) != 0;
-        let sf = (eflags & (1 << 7)) != 0;
-        let of = (eflags & (1 << 11)) != 0;
-
-        match instruction.mnemonic() {
-            Mnemonic::Jmp | Mnemonic::Call => BranchOutcome::Unconditional {
-                target_address: instruction.near_branch_target(),
-            },
-            Mnemonic::Je => {
-                if zf {
-                    BranchOutcome::ConditionMet {
-                        target_address: instruction.near_branch_target(),
-                    }
+        };
+        let near = matches!(
+            instruction.op0_kind(),
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+        );
+        match instruction.flow_control() {
+            FlowControl::UnconditionalBranch | FlowControl::Call if near => {
+                BranchOutcome::Unconditional { target_address: instruction.near_branch_target() }
+            }
+            FlowControl::UnconditionalBranch
+            | FlowControl::Call
+            | FlowControl::IndirectBranch
+            | FlowControl::IndirectCall
+            | FlowControl::Return => BranchOutcome::Indirect,
+            FlowControl::ConditionalBranch if instruction.is_jcc_short_or_near() => {
+                if condition_holds(instruction.condition_code(), eflags) {
+                    BranchOutcome::ConditionMet { target_address: instruction.near_branch_target() }
                 } else {
                     BranchOutcome::ConditionNotMet
                 }
             }
-            Mnemonic::Jne => {
-                if !zf {
-                    BranchOutcome::ConditionMet {
-                        target_address: instruction.near_branch_target(),
-                    }
-                } else {
-                    BranchOutcome::ConditionNotMet
-                }
-            }
-            Mnemonic::Jg => {
-                if !zf && (sf == of) {
-                    BranchOutcome::ConditionMet {
-                        target_address: instruction.near_branch_target(),
-                    }
-                } else {
-                    BranchOutcome::ConditionNotMet
-                }
-            }
-            Mnemonic::Jl => {
-                if sf != of {
-                    BranchOutcome::ConditionMet {
-                        target_address: instruction.near_branch_target(),
-                    }
-                } else {
-                    BranchOutcome::ConditionNotMet
-                }
+            FlowControl::ConditionalBranch if near => {
+                BranchOutcome::DependsOnRcx { target_address: instruction.near_branch_target() }
             }
             _ => BranchOutcome::NonControlFlow,
         }
     }
 }
 
-
 // ============================================================================
 // DICTIONARY SCANNER & SIGNATURE DATABASE
 // ============================================================================
 
-/// A hunting rule for real-time binary pattern matching.
-/// NOTE: Does not derive Copy — contains heap-allocated Strings.
+/// A byte pattern searched for in every frame.
 pub struct DictionaryRule {
     pub label: String,
     pub pattern: Vec<u8>,
@@ -297,66 +469,44 @@ pub struct DictionaryMatch {
 }
 
 impl DictionaryRule {
-    /// Returns the default threat-hunting library containing common
-    /// indicators: outbound URLs, anti-debugging signatures, encoding
-    /// alphabets, and embedded executable headers.
+    fn rule(label: &str, pattern: &[u8], description: &str) -> Self {
+        Self { label: label.into(), pattern: pattern.to_vec(), description: description.into() }
+    }
+
+    /// Default hunting rules: URLs, anti-debug APIs, the Base64 alphabet,
+    /// and the PE header magic.
     pub fn get_default_hunting_library() -> Vec<Self> {
         vec![
-            DictionaryRule {
-                label: "NET_URI_HTTP".to_string(),
-                pattern: b"http://".to_vec(),
-                description: "Outbound HTTP Connection String".to_string(),
-            },
-            DictionaryRule {
-                label: "NET_URI_HTTPS".to_string(),
-                pattern: b"https://".to_vec(),
-                description: "Encrypted HTTPS Connection String".to_string(),
-            },
-            DictionaryRule {
-                label: "ANTI_DBG_PRESENT".to_string(),
-                pattern: b"IsDebuggerPresent".to_vec(),
-                description: "Anti-Debug Presence Check API".to_string(),
-            },
-            DictionaryRule {
-                label: "ANTI_DBG_PTRACE".to_string(),
-                pattern: b"ptrace".to_vec(),
-                description: "Process Trace Request (Linux)".to_string(),
-            },
-            DictionaryRule {
-                label: "CRYPTO_BASE64".to_string(),
-                pattern: b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".to_vec(),
-                description: "Base64 Encoding Alphabet Matrix".to_string(),
-            },
-            DictionaryRule {
-                label: "PE_MAGIC_HEADER".to_string(),
-                pattern: b"MZ".to_vec(),
-                description: "Embedded Portable Executable Header".to_string(),
-            },
+            Self::rule("NET_URI_HTTP", b"http://", "Outbound HTTP connection string"),
+            Self::rule("NET_URI_HTTPS", b"https://", "HTTPS connection string"),
+            Self::rule("ANTI_DBG_PRESENT", b"IsDebuggerPresent", "Anti-debug presence check API"),
+            Self::rule("ANTI_DBG_PTRACE", b"ptrace", "Process trace request (Linux)"),
+            Self::rule(
+                "CRYPTO_BASE64",
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+                "Base64 encoding alphabet",
+            ),
+            Self::rule("PE_MAGIC_HEADER", b"MZ", "Embedded PE executable header"),
         ]
     }
 }
 
-/// Linear scanner that searches target memory buffers against
-/// the active dictionary rule set.
+/// Linear search of a buffer against a rule set.
 pub struct MemoryScanner;
 
 impl MemoryScanner {
-    pub fn scan_buffer(
-        buffer: &[u8],
-        dictionary: &[DictionaryRule],
-    ) -> Vec<DictionaryMatch> {
+    pub fn scan_buffer(buffer: &[u8], dictionary: &[DictionaryRule]) -> Vec<DictionaryMatch> {
         let mut matches = Vec::new();
         for rule in dictionary {
-            let p_len = rule.pattern.len();
-            if p_len == 0 || p_len > buffer.len() {
+            if rule.pattern.is_empty() {
                 continue;
             }
-            for i in 0..=(buffer.len() - p_len) {
-                if &buffer[i..(i + p_len)] == rule.pattern.as_slice() {
+            for (i, window) in buffer.windows(rule.pattern.len()).enumerate() {
+                if window == rule.pattern.as_slice() {
                     matches.push(DictionaryMatch {
                         label: rule.label.clone(),
                         start_offset: i,
-                        length: p_len,
+                        length: rule.pattern.len(),
                     });
                 }
             }
@@ -365,8 +515,7 @@ impl MemoryScanner {
     }
 }
 
-/// External signature rule for loading from YARA-compatible rule files,
-/// ClamAV-compatible signature databases, or custom byte-sequence definitions.
+/// A signature rule: a byte sequence with an id, source and severity.
 #[derive(Debug, Clone)]
 pub struct SignatureRule {
     pub rule_id: String,
@@ -376,8 +525,8 @@ pub struct SignatureRule {
     pub severity: u8, // 0=info, 1=low, 2=medium, 3=high, 4=critical
 }
 
-/// Pluggable signature database engine supporting multiple backends.
-/// Performs multi-pass buffer evaluation against all registered rules.
+/// Signature rules evaluated against each buffer.
+#[derive(Default)]
 pub struct SignatureDatabaseEngine {
     pub active_rules_count: u32,
     rules: Vec<SignatureRule>,
@@ -385,10 +534,7 @@ pub struct SignatureDatabaseEngine {
 
 impl SignatureDatabaseEngine {
     pub fn new() -> Self {
-        Self {
-            active_rules_count: 0,
-            rules: Vec::new(),
-        }
+        Self::default()
     }
 
     pub fn register_rule(&mut self, rule: SignatureRule) {
@@ -396,75 +542,44 @@ impl SignatureDatabaseEngine {
         self.rules.push(rule);
     }
 
-    /// Loads default heuristics covering common packing and
-    /// anti-analysis indicators.
+    /// Packer and injection markers.
     pub fn load_default_heuristics(&mut self) {
-        let defaults = vec![
-            SignatureRule {
-                rule_id: "SIG_UPX_PACKED".to_string(),
-                engine_source: "custom".to_string(),
-                pattern: b"UPX0".to_vec(),
-                description: "UPX-compressed binary section marker detected".to_string(),
-                severity: 1,
-            },
-            SignatureRule {
-                rule_id: "SIG_PETITE_PACKED".to_string(),
-                engine_source: "custom".to_string(),
-                pattern: b"petite".to_vec(),
-                description: "Petite packer section header detected".to_string(),
-                severity: 1,
-            },
-            SignatureRule {
-                rule_id: "SIG_VM_PROTECT".to_string(),
-                engine_source: "custom".to_string(),
-                pattern: b".vmp0".to_vec(),
-                description: "VMProtect virtualization section marker".to_string(),
-                severity: 3,
-            },
-            SignatureRule {
-                rule_id: "SIG_IMPORT_DLL_INJECT".to_string(),
-                engine_source: "custom".to_string(),
-                pattern: b"LoadLibraryA".to_vec(),
-                description: "Dynamic library injection API import".to_string(),
-                severity: 2,
-            },
+        let defaults: [(&str, &[u8], &str, u8); 4] = [
+            ("SIG_UPX_PACKED", b"UPX0", "UPX-compressed binary section marker", 1),
+            ("SIG_PETITE_PACKED", b"petite", "Petite packer section header", 1),
+            ("SIG_VM_PROTECT", b".vmp0", "VMProtect virtualization section marker", 3),
+            ("SIG_IMPORT_DLL_INJECT", b"LoadLibraryA", "Dynamic library loading API import", 2),
         ];
-        for rule in defaults {
-            self.register_rule(rule);
+        for (id, pattern, description, severity) in defaults {
+            self.register_rule(SignatureRule {
+                rule_id: id.to_string(),
+                engine_source: "builtin".to_string(),
+                pattern: pattern.to_vec(),
+                description: description.to_string(),
+                severity,
+            });
         }
     }
 
-    /// Evaluates a buffer against all registered signature rules.
-    /// Primary hook point for integrating external scanner backends
-    /// (YARA via yara-rust, ClamAV via libclamav FFI).
+    /// Rules found in `buffer`, one entry per rule.
     pub fn evaluate_buffer(&self, buffer: &[u8]) -> Vec<String> {
-        let mut hits = Vec::new();
-        for rule in &self.rules {
-            let p_len = rule.pattern.len();
-            if p_len == 0 || p_len > buffer.len() {
-                continue;
-            }
-            for i in 0..=(buffer.len() - p_len) {
-                if &buffer[i..(i + p_len)] == rule.pattern.as_slice() {
-                    hits.push(format!(
-                        "[{}] {} (severity: {})",
-                        rule.engine_source, rule.rule_id, rule.severity
-                    ));
-                    break;
-                }
-            }
-        }
-        hits
+        self.rules
+            .iter()
+            .filter(|rule| {
+                !rule.pattern.is_empty()
+                    && buffer.windows(rule.pattern.len()).any(|w| w == rule.pattern.as_slice())
+            })
+            .map(|rule| format!("[{}] {} (severity: {})", rule.engine_source, rule.rule_id, rule.severity))
+            .collect()
     }
 }
 
-
 // ============================================================================
-// MIRROR ILLUSION STRUCTURAL DIFF ENGINE
+// STRUCTURAL & SECTION-AWARE DIFF
 // ============================================================================
 
-/// Status of a single 16-byte grid line in the dual-pane diff viewport.
-#[derive(Debug, Clone, PartialEq)]
+/// Status of a byte (or entry) in the diff view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffStatus {
     Identical,
     Modified,
@@ -472,8 +587,7 @@ pub enum DiffStatus {
     Deleted,
 }
 
-/// A single row in the diff grid. Represents 16 bytes of aligned
-/// comparison data with per-byte status flags and section context.
+/// One row of the diff grid: up to 16 bytes from each side.
 #[derive(Debug, Clone)]
 pub struct DiffGridLine {
     pub file_a_offset: u64,
@@ -484,56 +598,13 @@ pub struct DiffGridLine {
     pub section_name: String,
 }
 
-/// Describes a binary section boundary (ELF/PE segment or section header).
-/// Used to align diffs by logical structure rather than raw file offsets.
+/// An ELF/PE section: where it sits in the file and how long it is.
 #[derive(Debug, Clone)]
 pub struct BinarySectionBoundary {
     pub name: String,
     pub virtual_address: u64,
     pub file_offset: u64,
     pub size: u64,
-}
-
-/// Quick structural diff comparing two instruction streams by
-/// (address, length) pairs for the hex heatmap.
-pub fn calculate_structural_diff(
-    baseline: &[(u64, u8)],
-    current: &[(u64, u8)],
-) -> Vec<DiffEntry> {
-    let base_set: HashSet<(u64, u8)> = baseline.iter().cloned().collect();
-    let curr_set: HashSet<(u64, u8)> = current.iter().cloned().collect();
-    let mut diffs = Vec::new();
-
-    for &(addr, len) in baseline.iter() {
-        if curr_set.contains(&(addr, len)) {
-            continue;
-        }
-        let is_deleted = !current.iter().any(|(a, _)| *a == addr);
-        diffs.push(DiffEntry {
-            address: addr,
-            length: len,
-            status: if is_deleted {
-                DiffStatus::Deleted
-            } else {
-                DiffStatus::Modified
-            },
-        });
-    }
-
-    for &(addr, len) in current.iter() {
-        if !base_set.contains(&(addr, len)) {
-            if !baseline.iter().any(|(a, _)| *a == addr) {
-                diffs.push(DiffEntry {
-                    address: addr,
-                    length: len,
-                    status: DiffStatus::Inserted,
-                });
-            }
-        }
-    }
-
-    diffs.sort_by_key(|d| d.address);
-    diffs
 }
 
 /// Lightweight diff entry for heatmap integration.
@@ -544,8 +615,72 @@ pub struct DiffEntry {
     pub status: DiffStatus,
 }
 
-/// Full section-aware binary diff that aligns two files by their
-/// ELF/PE section boundaries rather than raw byte offsets.
+/// Compares two instruction streams given as (address, length) pairs.
+pub fn calculate_structural_diff(baseline: &[(u64, u8)], current: &[(u64, u8)]) -> Vec<DiffEntry> {
+    let base_set: HashSet<(u64, u8)> = baseline.iter().copied().collect();
+    let curr_set: HashSet<(u64, u8)> = current.iter().copied().collect();
+    let base_addrs: HashSet<u64> = baseline.iter().map(|(a, _)| *a).collect();
+    let curr_addrs: HashSet<u64> = current.iter().map(|(a, _)| *a).collect();
+    let mut diffs = Vec::new();
+
+    for &(address, length) in baseline {
+        if !curr_set.contains(&(address, length)) {
+            let status = if curr_addrs.contains(&address) { DiffStatus::Modified } else { DiffStatus::Deleted };
+            diffs.push(DiffEntry { address, length, status });
+        }
+    }
+    for &(address, length) in current {
+        if !base_set.contains(&(address, length)) && !base_addrs.contains(&address) {
+            diffs.push(DiffEntry { address, length, status: DiffStatus::Inserted });
+        }
+    }
+    diffs.sort_by_key(|d| d.address);
+    diffs
+}
+
+/// Bytes of a section inside `data`, clipped to the file.
+fn section_bytes<'a>(data: &'a [u8], sec: Option<&BinarySectionBoundary>) -> (&'a [u8], u64) {
+    match sec {
+        Some(s) => {
+            let start = (s.file_offset as usize).min(data.len());
+            let end = start.saturating_add(s.size as usize).min(data.len());
+            (&data[start..end], s.file_offset)
+        }
+        None => (&[], 0),
+    }
+}
+
+fn diff_section(name: &str, a: &[u8], a_off: u64, b: &[u8], b_off: u64, out: &mut Vec<DiffGridLine>) {
+    let longest = a.len().max(b.len());
+    for row in (0..longest).step_by(16) {
+        let ca = &a[row.min(a.len())..(row + 16).min(a.len())];
+        let cb = &b[row.min(b.len())..(row + 16).min(b.len())];
+        let width = ca.len().max(cb.len());
+        let status: Vec<DiffStatus> = (0..width)
+            .map(|i| match (ca.get(i), cb.get(i)) {
+                (Some(x), Some(y)) if x == y => DiffStatus::Identical,
+                (Some(_), Some(_)) => DiffStatus::Modified,
+                (Some(_), None) => DiffStatus::Deleted,
+                _ => DiffStatus::Inserted,
+            })
+            .collect();
+        if status.iter().any(|s| *s != DiffStatus::Identical) {
+            out.push(DiffGridLine {
+                file_a_offset: a_off + row as u64,
+                file_a_bytes: ca.to_vec(),
+                file_b_offset: b_off + row as u64,
+                file_b_bytes: cb.to_vec(),
+                per_byte_status: status,
+                section_name: name.to_string(),
+            });
+        }
+    }
+}
+
+/// Section-aware binary diff: sections are paired by name, so code that
+/// moved with its section still lines up. Rows hold 16 bytes; bytes past
+/// the end of the shorter section are Deleted (only in A) or Inserted
+/// (only in B), and so are whole sections present on one side.
 pub fn calculate_section_aware_diff(
     data_a: &[u8],
     data_b: &[u8],
@@ -553,217 +688,125 @@ pub fn calculate_section_aware_diff(
     sections_b: &[BinarySectionBoundary],
 ) -> Vec<DiffGridLine> {
     let mut grid_lines = Vec::new();
-
     for sec_a in sections_a {
-        let sec_b = match sections_b.iter().find(|s| s.name == sec_a.name) {
-            Some(s) => s,
-            None => continue,
-        };
-
-        let compare_length = sec_a.size.min(sec_b.size) as usize;
-        let start_a = sec_a.file_offset as usize;
-        let start_b = sec_b.file_offset as usize;
-
-        let safe_len = compare_length
-            .min(data_a.len().saturating_sub(start_a))
-            .min(data_b.len().saturating_sub(start_b));
-
-        let mut offset = 0;
-        while offset + 16 <= safe_len {
-            let chunk_a = &data_a[start_a + offset..start_a + offset + 16];
-            let chunk_b = &data_b[start_b + offset..start_b + offset + 16];
-
-            let mut per_byte = Vec::with_capacity(16);
-            let mut has_any_diff = false;
-            for i in 0..16 {
-                if chunk_a[i] != chunk_b[i] {
-                    per_byte.push(DiffStatus::Modified);
-                    has_any_diff = true;
-                } else {
-                    per_byte.push(DiffStatus::Identical);
-                }
-            }
-
-            if has_any_diff {
-                grid_lines.push(DiffGridLine {
-                    file_a_offset: sec_a.file_offset + offset as u64,
-                    file_a_bytes: chunk_a.to_vec(),
-                    file_b_offset: sec_b.file_offset + offset as u64,
-                    file_b_bytes: chunk_b.to_vec(),
-                    per_byte_status: per_byte,
-                    section_name: sec_a.name.clone(),
-                });
-            }
-
-            offset += 16;
-        }
+        let sec_b = sections_b.iter().find(|s| s.name == sec_a.name);
+        let (a, a_off) = section_bytes(data_a, Some(sec_a));
+        let (b, b_off) = section_bytes(data_b, sec_b);
+        diff_section(&sec_a.name, a, a_off, b, b_off, &mut grid_lines);
     }
-
+    for sec_b in sections_b.iter().filter(|b| !sections_a.iter().any(|a| a.name == b.name)) {
+        let (b, b_off) = section_bytes(data_b, Some(sec_b));
+        diff_section(&sec_b.name, &[], 0, b, b_off, &mut grid_lines);
+    }
     grid_lines
 }
 
-
 // ============================================================================
-// TRI-TIER SCOPE ENGINE
+// SCOPE ENGINE
 // ============================================================================
 
-/// Three concurrent analytical layers that classify the context of each
-/// execution frame: Global (cross-references), Local (function block),
-/// and Micro (individual instruction side-effects).
-
+/// Analytical scope of a frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScopeTier {
-    /// Global: maps cross-references, export footprints, and entropy strips.
+    /// Outside any registered function.
     Global,
-    /// Local: isolates analysis to the active function block.
-    /// NOTE: Contains a String, so this enum cannot be Copy.
+    /// Inside a registered function.
     Local { function_name: String, start_rip: u64 },
-    /// Micro: monitors individual instruction side-effects.
+    /// Single-instruction view.
     Micro,
 }
 
-/// Predicted implicit register and memory modifications for an instruction.
-#[derive(Debug, Clone)]
+/// Registers and memory an instruction writes, and whether it changes
+/// RFLAGS.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct MicroSideEffect {
-    pub implicit_write_registers: Vec<String>,
-    pub implicit_memory_writes: Vec<u64>,
-    pub flags_affected: bool,
+    /// Registers written, explicit operands and implicit ones (RSP for
+    /// push, RDX:RAX for mul, ...).
+    pub written_registers: Vec<String>,
+    /// Addresses written whose value is known from the instruction alone
+    /// (absolute and RIP-relative operands).
+    pub memory_writes: Vec<u64>,
+    /// True when the instruction modifies any RFLAGS bit.
+    pub flags_modified: bool,
 }
 
-/// The scope engine that determines the current analytical context
-/// based on the instruction pointer and control flow history.
+/// Tracks registered function ranges and the scope of the current RIP.
 pub struct ScopeEngine {
     pub current_tier: ScopeTier,
     pub function_boundaries: HashMap<String, (u64, u64)>,
-    pub global_xref_count: usize,
-    pub region_entropy: f64,
+}
+
+impl Default for ScopeEngine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ScopeEngine {
     pub fn new() -> Self {
-        Self {
-            current_tier: ScopeTier::Global,
-            function_boundaries: HashMap::new(),
-            global_xref_count: 0,
-            region_entropy: 0.0,
-        }
+        Self { current_tier: ScopeTier::Global, function_boundaries: HashMap::new() }
     }
 
-    /// Determines the active scope tier based on the current RIP.
+    /// Sets the tier from the function ranges that contain `rip`.
     pub fn update_scope_for_rip(&mut self, rip: u64) {
-        for (name, (start, end)) in &self.function_boundaries {
-            if rip >= *start && rip < *end {
-                self.current_tier = ScopeTier::Local {
-                    function_name: name.clone(),
-                    start_rip: *start,
-                };
-                return;
-            }
-        }
-        self.current_tier = ScopeTier::Global;
+        self.current_tier = self
+            .function_boundaries
+            .iter()
+            .find(|(_, (start, end))| rip >= *start && rip < *end)
+            .map(|(name, (start, _))| ScopeTier::Local { function_name: name.clone(), start_rip: *start })
+            .unwrap_or(ScopeTier::Global);
     }
 
-    /// Registers a function boundary for local scope tracking.
+    /// Registers a function range [start, end).
     pub fn register_function(&mut self, name: String, start: u64, end: u64) {
         self.function_boundaries.insert(name, (start, end));
     }
 
-    /// Analyzes the decoded instruction to predict which registers
-    /// and memory locations will be implicitly modified.
-    pub fn predict_side_effects(
-        &self,
-        bytes: &[u8],
-        rip: u64,
-    ) -> MicroSideEffect {
-        let max_safe = std::cmp::min(bytes.len(), 15);
-        if max_safe == 0 {
-            return MicroSideEffect {
-                implicit_write_registers: Vec::new(),
-                implicit_memory_writes: Vec::new(),
-                flags_affected: false,
-            };
-        }
+    /// Side effects of the instruction at `rip`, from iced-x86's
+    /// instruction info (used registers, used memory, RFLAGS written).
+    pub fn predict_side_effects(&self, bytes: &[u8], rip: u64) -> MicroSideEffect {
+        let Some(instruction) = decode_instruction(bytes, rip) else {
+            return MicroSideEffect::default();
+        };
+        let writes = |a: OpAccess| {
+            matches!(a, OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite)
+        };
+        let mut factory = InstructionInfoFactory::new();
+        let info = factory.info(&instruction);
 
-        let mut decoder =
-            Decoder::with_ip(64, &bytes[0..max_safe], rip, DecoderOptions::NONE);
-        let mut instruction = Instruction::default();
-        decoder.decode_out(&mut instruction);
-
-        if instruction.is_invalid() {
-            return MicroSideEffect {
-                implicit_write_registers: Vec::new(),
-                implicit_memory_writes: Vec::new(),
-                flags_affected: false,
-            };
-        }
-
-        let mut written_regs = Vec::new();
-        let mut mem_writes = Vec::new();
-        let mut flags = false;
-
-        let mut info_factory = iced_x86::InstructionInfoFactory::new();
-        let info = info_factory.info(&instruction);
-
-        for i in 0..instruction.op_count() {
-            let access = info.op_access(i);
-            match instruction.op_kind(i) {
-                iced_x86::OpKind::Register => {
-                    let reg = instruction.op_register(i);
-                    if reg != iced_x86::Register::None {
-                        let name = format!("{:?}", reg);
-                        if instruction.mnemonic() != Mnemonic::Push
-                            && instruction.mnemonic() != Mnemonic::Pop
-                        {
-                            match access {
-                                iced_x86::OpAccess::Write
-                                | iced_x86::OpAccess::ReadWrite => {
-                                    written_regs.push(name);
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                iced_x86::OpKind::Memory => {
-                    match access {
-                        iced_x86::OpAccess::Write
-                        | iced_x86::OpAccess::ReadWrite => {
-                            let disp = instruction.memory_displacement64();
-                            if disp != 0 {
-                                mem_writes.push(disp as u64);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
+        let mut written_registers: Vec<String> = Vec::new();
+        for used in info.used_registers().iter().filter(|u| writes(u.access())) {
+            let name = format!("{:?}", used.register()).to_uppercase();
+            if !written_registers.contains(&name) {
+                written_registers.push(name);
             }
         }
-
-        use iced_x86::FlowControl;
-        match instruction.flow_control() {
-            FlowControl::Next | FlowControl::ConditionalBranch => {
-                flags = true;
-            }
-            _ => {}
-        }
+        let memory_writes = info
+            .used_memory()
+            .iter()
+            .filter(|m| writes(m.access()))
+            .filter_map(|m| {
+                // 64-bit mode: CS/DS/ES/SS have base 0; FS/GS and general
+                // registers are unknown without the thread's state.
+                m.virtual_address(0, |reg, _, _| {
+                    matches!(reg, Register::CS | Register::DS | Register::ES | Register::SS).then_some(0)
+                })
+            })
+            .collect();
 
         MicroSideEffect {
-            implicit_write_registers: written_regs,
-            implicit_memory_writes: mem_writes,
-            flags_affected: flags,
+            written_registers,
+            memory_writes,
+            flags_modified: instruction.rflags_modified() != 0,
         }
     }
 }
 
-
 // ============================================================================
-// MULTIVERSE SECURITY INFRASTRUCTURE PROVIDERS
+// EXTERNAL SCANNER INTERFACE
 // ============================================================================
 
-/// Orchestrates independent local scanners and cloud intelligence
-/// infrastructure using decoupled background pipelines.
-
+/// Aggregate result from a multi-engine lookup service.
 #[derive(Debug, Clone)]
 pub struct GlobalSpreadMetrics {
     pub detection_count: u32,
@@ -780,9 +823,9 @@ pub enum ScanEngineStatus {
     Error(String),
 }
 
-/// Trait for external scanner backends. Implementations can wrap
-/// YARA-compatible engines, ClamAV-compatible engines, or cloud
-/// hash-lookup services.
+/// Interface for scanner backends (a YARA or ClamAV binding, a hash
+/// lookup service). stave-core ships no implementation; hosts plug theirs
+/// in.
 #[async_trait]
 pub trait ExternalScannerProvider: Send + Sync {
     fn name(&self) -> &'static str;
@@ -790,150 +833,302 @@ pub trait ExternalScannerProvider: Send + Sync {
     async fn scan_hash(&self, sha256: &str) -> ScanEngineStatus;
 }
 
-
 // ============================================================================
-// SELF-ASSEMBLING IPC TRANSMISSION FRAMEWORK
+// IPC LISTENER
 // ============================================================================
 
+/// Default TCP port of the loopback transport.
+pub const DEFAULT_IPC_PORT: u16 = 21860;
+
+/// Where the listener accepts frames.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcTransport {
-    UnixSocket(String),
-    TcpNetwork(u16),
+    UnixSocket(PathBuf),
+    /// TCP on 127.0.0.1 only.
+    TcpLoopback(u16),
 }
 
-/// Wire-format payload for the Wine/Windows named-pipe translation bridge.
-/// Packed to match the C++ struct layout on the other side of the FFI.
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct WineIpcPayload {
+/// One frame on the wire, little-endian, 31 bytes:
+/// u64 rip, u32 eflags, u32 buffer_len (bytes used, <= 15), u8[15] bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FramePayload {
     pub rip: u64,
     pub eflags: u32,
     pub buffer_len: u32,
     pub bytes: [u8; 15],
 }
 
-/// Dynamically assembles the most efficient IPC transport for the
-/// current host environment at startup.
+impl FramePayload {
+    pub const WIRE_SIZE: usize = 31;
+
+    pub fn new(rip: u64, eflags: u32, instruction: &[u8]) -> Self {
+        let mut bytes = [0u8; 15];
+        let n = instruction.len().min(15);
+        bytes[..n].copy_from_slice(&instruction[..n]);
+        Self { rip, eflags, buffer_len: n as u32, bytes }
+    }
+
+    pub fn encode(&self) -> [u8; Self::WIRE_SIZE] {
+        let mut out = [0u8; Self::WIRE_SIZE];
+        out[0..8].copy_from_slice(&self.rip.to_le_bytes());
+        out[8..12].copy_from_slice(&self.eflags.to_le_bytes());
+        out[12..16].copy_from_slice(&self.buffer_len.to_le_bytes());
+        out[16..31].copy_from_slice(&self.bytes);
+        out
+    }
+
+    pub fn decode(raw: &[u8; Self::WIRE_SIZE]) -> Self {
+        let mut bytes = [0u8; 15];
+        bytes.copy_from_slice(&raw[16..31]);
+        Self {
+            rip: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
+            eflags: u32::from_le_bytes(raw[8..12].try_into().unwrap()),
+            buffer_len: u32::from_le_bytes(raw[12..16].try_into().unwrap()),
+            bytes,
+        }
+    }
+
+    /// The instruction bytes actually in use.
+    pub fn instruction(&self) -> &[u8] {
+        &self.bytes[..(self.buffer_len as usize).min(15)]
+    }
+}
+
+/// Called with every JSON report the listener sends back.
+pub type FrameObserver = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// A running listener. Dropping it stops accepting connections and
+/// removes the socket file.
+pub struct IpcListenerHandle {
+    pub transport: IpcTransport,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for IpcListenerHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        if let IpcTransport::UnixSocket(path) = &self.transport {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Chooses and runs the IPC transport.
 pub struct HybridIpcOrchestrator;
 
 impl HybridIpcOrchestrator {
     pub fn is_containerized() -> bool {
         Path::new("/.dockerenv").exists()
+            || Path::new("/run/.containerenv").exists()
             || Path::new("/var/run/secrets/kubernetes.io").exists()
-            || std::env::var("STAVE_CONTAINER_MODE").is_ok()
+            || std::env::var_os("STAVE_CONTAINER_MODE").is_some()
     }
 
-    pub fn is_waydroid_environment() -> bool {
-        Path::new("/dev/waydroid-binder").exists()
-            || std::fs::read_to_string("/proc/self/cgroup")
-                .map(|c| c.contains("waydroid"))
-                .unwrap_or(false)
+    /// $STAVE_SOCKET, else $XDG_RUNTIME_DIR/stave_bridge_ipc.sock, else
+    /// /tmp/stave-<uid>/stave_bridge_ipc.sock (a private directory).
+    pub fn default_socket_path() -> PathBuf {
+        if let Some(p) = std::env::var_os("STAVE_SOCKET") {
+            return PathBuf::from(p);
+        }
+        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+            return Path::new(&dir).join("stave_bridge_ipc.sock");
+        }
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        std::env::temp_dir().join(format!("stave-{uid}")).join("stave_bridge_ipc.sock")
     }
 
+    /// Unix socket on the host, TCP loopback (port $STAVE_PORT or 21860)
+    /// inside a container.
     pub fn auto_assemble_transport() -> IpcTransport {
         if Self::is_containerized() {
-            IpcTransport::TcpNetwork(21860)
+            let port = std::env::var("STAVE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_IPC_PORT);
+            IpcTransport::TcpLoopback(port)
         } else {
-            IpcTransport::UnixSocket("/tmp/stave_bridge_ipc.sock".to_string())
+            IpcTransport::UnixSocket(Self::default_socket_path())
         }
     }
 
-    /// Launches the IPC listener on a background thread. Uses Arc<Mutex<>>
-    /// for thread-safe access to the core engine from multiple IPC clients.
+    /// Binds `transport` and serves clients on background threads: every
+    /// 31-byte frame a client sends is ingested and answered with one JSON
+    /// line. Binding errors are returned, not swallowed.
     pub fn launch(
-        core_context: Arc<Mutex<HexHeatmapEngine>>,
-    ) -> std::io::Result<()> {
-        let transport = Self::auto_assemble_transport();
-        std::thread::spawn(move || {
-            let mut struct_buffer =
-                vec![0u8; std::mem::size_of::<WineIpcPayload>()];
-            match transport {
-                IpcTransport::UnixSocket(path) => {
-                    if Path::new(&path).exists() {
-                        let _ = std::fs::remove_file(&path);
-                    }
-                    let listener =
-                        std::os::unix::net::UnixListener::bind(path).unwrap();
-                    for mut stream in listener.incoming().flatten() {
-                        while stream.read_exact(&mut struct_buffer).is_ok() {
-                            Self::process_buffer(&struct_buffer, &core_context);
-                        }
-                    }
-                }
-                IpcTransport::TcpNetwork(port) => {
-                    let listener =
-                        TcpListener::bind(format!("0.0.0.0:{}", port)).unwrap();
-                    for stream in listener.incoming().flatten() {
-                        let _ = stream.set_nodelay(true);
-                        let mut s = stream;
-                        while s.read_exact(&mut struct_buffer).is_ok() {
-                            Self::process_buffer(&struct_buffer, &core_context);
-                        }
-                    }
-                }
+        core: Arc<Mutex<HexHeatmapEngine>>,
+        transport: IpcTransport,
+        observer: Option<FrameObserver>,
+    ) -> std::io::Result<IpcListenerHandle> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = match &transport {
+            IpcTransport::UnixSocket(path) => {
+                let listener = bind_unix(path)?;
+                listener.set_nonblocking(true)?;
+                std::thread::spawn(move || {
+                    accept_loop(&flag, || listener.accept().map(|(s, _)| s), core, observer)
+                })
             }
-        });
-        Ok(())
-    }
-
-    fn process_buffer(
-        raw_buffer: &[u8],
-        context: &Arc<Mutex<HexHeatmapEngine>>,
-    ) {
-        let payload =
-            unsafe { &*(raw_buffer.as_ptr() as *const WineIpcPayload) };
-        let mut core = context.lock().unwrap();
-
-        let coord = HexCoordinate {
-            q: (payload.rip & 0xFF) as i32,
-            r: ((payload.rip >> 8) & 0xFF) as i32,
+            IpcTransport::TcpLoopback(port) => {
+                let listener = std::net::TcpListener::bind(("127.0.0.1", *port))?;
+                listener.set_nonblocking(true)?;
+                std::thread::spawn(move || {
+                    accept_loop(
+                        &flag,
+                        || {
+                            let (s, _) = listener.accept()?;
+                            s.set_nodelay(true)?;
+                            Ok(s)
+                        },
+                        core,
+                        observer,
+                    )
+                })
+            }
         };
-        {
-            let entry = core.cell_matrix.entry(coord).or_insert(HexCellState {
-                coordinate: coord,
-                associated_ticks: Vec::new(),
-                total_disk_bytes: 0,
-                total_mem_bytes: 0,
-                total_net_bytes: 0,
-                has_breakpoint: false,
-                markers: HashSet::new(),
-            });
-            entry.associated_ticks.push(payload.rip);
-
-            let hit_count = entry.associated_ticks.len() as u64;
-            if hit_count > core.max_intensity_found {
-                core.max_intensity_found = hit_count;
-            }
-        }
-        // Borrow on `entry` is now dropped; safe to access other fields.
-
-        let usable_len = std::cmp::min(payload.buffer_len as usize, 15);
-        let instr_bytes = &payload.bytes[0..usable_len];
-
-        let _branch = BranchEvaluator::evaluate_execution_flow(
-            instr_bytes, payload.rip, payload.eflags,
-        );
-
-        let _dict_hits =
-            MemoryScanner::scan_buffer(instr_bytes, &core.hunting_dictionary);
-
-        let _sig_hits = core.signature_db.evaluate_buffer(instr_bytes);
+        Ok(IpcListenerHandle { transport, stop, thread: Some(thread) })
     }
 }
 
+/// Binds a unix socket at `path`. A stale socket is replaced; a live one
+/// (another listener answers) or a non-socket file is an error.
+fn bind_unix(path: &Path) -> std::io::Result<std::os::unix::net::UnixListener> {
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+    if let Some(dir) = path.parent() {
+        if !dir.exists() {
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        let meta = std::fs::metadata(dir)?;
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        let shared = meta.permissions().mode() & 0o022 != 0 && meta.permissions().mode() & 0o1000 == 0;
+        if meta.uid() != uid && shared {
+            return Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("{} is writable by others and not ours", dir.display()),
+            ));
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.file_type().is_socket() {
+            return Err(std::io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!("{} exists and is not a socket", path.display()),
+            ));
+        }
+        if std::os::unix::net::UnixStream::connect(path).is_ok() {
+            return Err(std::io::Error::new(
+                ErrorKind::AddrInUse,
+                format!("another listener is serving {}", path.display()),
+            ));
+        }
+        std::fs::remove_file(path)?;
+    }
+    let listener = std::os::unix::net::UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+trait FrameStream: Read + Write + Send + 'static {
+    fn set_timeout(&self, t: Duration) -> std::io::Result<()>;
+}
+
+impl FrameStream for std::os::unix::net::UnixStream {
+    fn set_timeout(&self, t: Duration) -> std::io::Result<()> {
+        self.set_nonblocking(false)?;
+        self.set_read_timeout(Some(t))
+    }
+}
+
+impl FrameStream for std::net::TcpStream {
+    fn set_timeout(&self, t: Duration) -> std::io::Result<()> {
+        self.set_nonblocking(false)?;
+        self.set_read_timeout(Some(t))
+    }
+}
+
+fn accept_loop<S: FrameStream>(
+    stop: &Arc<AtomicBool>,
+    mut accept: impl FnMut() -> std::io::Result<S>,
+    core: Arc<Mutex<HexHeatmapEngine>>,
+    observer: Option<FrameObserver>,
+) {
+    let mut clients = Vec::new();
+    while !stop.load(Ordering::Relaxed) {
+        match accept() {
+            Ok(stream) => {
+                let (core, observer, stop) = (core.clone(), observer.clone(), stop.clone());
+                clients.push(std::thread::spawn(move || serve_client(stream, &core, observer, &stop)));
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(50)),
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+        clients.retain(|c| !c.is_finished());
+    }
+    for c in clients {
+        let _ = c.join();
+    }
+}
+
+fn serve_client<S: FrameStream>(
+    mut stream: S,
+    core: &Mutex<HexHeatmapEngine>,
+    observer: Option<FrameObserver>,
+    stop: &AtomicBool,
+) {
+    if stream.set_timeout(Duration::from_millis(200)).is_err() {
+        return;
+    }
+    let mut frame = [0u8; FramePayload::WIRE_SIZE];
+    let mut filled = 0;
+    while !stop.load(Ordering::Relaxed) {
+        match stream.read(&mut frame[filled..]) {
+            Ok(0) => return,
+            Ok(n) => filled += n,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
+                continue
+            }
+            Err(_) => return,
+        }
+        if filled < frame.len() {
+            continue;
+        }
+        filled = 0;
+        let payload = FramePayload::decode(&frame);
+        let json = lock(core).ingest_frame(payload.instruction(), payload.rip, payload.eflags).to_json();
+        if let Some(obs) = &observer {
+            obs(&json);
+        }
+        if stream.write_all(json.as_bytes()).and_then(|_| stream.write_all(b"\n")).is_err() {
+            return;
+        }
+    }
+}
 
 // ============================================================================
-// C-COMPATIBLE FFI BOUNDARY LAYER
+// C ABI
 // ============================================================================
 
-/// Opaque context handle exposed to C/C++ host environments.
-/// Internally wraps the thread-safe Arc<Mutex<>> core engine.
-pub struct StaveCoreContext;
+/// Opaque handle given to C/C++ hosts.
+pub struct StaveCoreContext {
+    core: Arc<Mutex<HexHeatmapEngine>>,
+    listener: Mutex<Option<IpcListenerHandle>>,
+}
 
-/// Initializes the Warlock's Stave engine and returns an opaque handle.
+impl StaveCoreContext {
+    pub fn engine(&self) -> Arc<Mutex<HexHeatmapEngine>> {
+        self.core.clone()
+    }
+}
+
+/// Creates an engine and returns its handle. No listener is started; call
+/// `stave_start_ipc_listener` for that.
 ///
 /// # Safety
-/// The returned pointer must be passed to `destroy_warlock_stave()` to
-/// free resources. Do not double-free.
+/// The returned pointer must be released with `destroy_warlock_stave()`
+/// exactly once.
 ///
 /// # Example (C)
 /// ```c
@@ -944,18 +1139,41 @@ pub struct StaveCoreContext;
 /// ```
 #[no_mangle]
 pub unsafe extern "C" fn initialize_warlock_stave() -> *mut StaveCoreContext {
-    let core = Arc::new(Mutex::new(HexHeatmapEngine::new()));
-    let _ = HybridIpcOrchestrator::launch(core.clone());
-    Box::into_raw(Box::new(core)) as *mut StaveCoreContext
+    Box::into_raw(Box::new(StaveCoreContext {
+        core: Arc::new(Mutex::new(HexHeatmapEngine::new())),
+        listener: Mutex::new(None),
+    }))
 }
 
-/// Ingests a single execution frame from the host debugger.
-/// Returns a JSON-Lines string describing branch evaluation and threat hits.
+/// Starts the IPC listener for this engine on the default transport.
+/// Returns 0 on success, -1 for a null handle, -2 when one is already
+/// running, -3 when binding failed.
 ///
 /// # Safety
-/// - `context` must be a valid pointer from `initialize_warlock_stave()`.
-/// - `raw_buffer_ptr` must be a valid pointer to at least `buffer_length` bytes.
-/// - The returned pointer must be freed with `free_stave_string()`.
+/// `context` must come from `initialize_warlock_stave()` and not be
+/// destroyed.
+#[no_mangle]
+pub unsafe extern "C" fn stave_start_ipc_listener(context: *mut StaveCoreContext) -> c_int {
+    let Some(ctx) = context.as_ref() else { return -1 };
+    let mut slot = lock(&ctx.listener);
+    if slot.is_some() {
+        return -2;
+    }
+    match HybridIpcOrchestrator::launch(ctx.core.clone(), HybridIpcOrchestrator::auto_assemble_transport(), None) {
+        Ok(handle) => {
+            *slot = Some(handle);
+            0
+        }
+        Err(_) => -3,
+    }
+}
+
+/// Ingests one execution frame. Returns the JSON report; free it with
+/// `free_stave_string()`.
+///
+/// # Safety
+/// - `context` must be a live pointer from `initialize_warlock_stave()`.
+/// - `raw_buffer_ptr` must point to at least `buffer_length` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn stave_ingest_frame(
     context: *mut StaveCoreContext,
@@ -964,198 +1182,170 @@ pub unsafe extern "C" fn stave_ingest_frame(
     current_rip: u64,
     eflags: u32,
 ) -> *mut c_char {
-    if context.is_null() || raw_buffer_ptr.is_null() || buffer_length == 0 {
+    let Some(ctx) = context.as_ref() else {
+        return STATIC_FFI_ERROR.as_ptr() as *mut c_char;
+    };
+    if raw_buffer_ptr.is_null() || buffer_length == 0 {
         return STATIC_FFI_ERROR.as_ptr() as *mut c_char;
     }
-
-    let core_arc = &*(context as *mut Arc<Mutex<HexHeatmapEngine>>);
-    let mut core = core_arc.lock().unwrap();
-    let memory_slice = std::slice::from_raw_parts(raw_buffer_ptr, buffer_length);
-
-    let hex_coord = HexCoordinate {
-        q: (current_rip & 0xFF) as i32,
-        r: ((current_rip >> 8) & 0xFF) as i32,
-    };
-
-    {
-        let entry = core.cell_matrix.entry(hex_coord).or_insert(HexCellState {
-            coordinate: hex_coord,
-            associated_ticks: Vec::new(),
-            total_disk_bytes: 0,
-            total_mem_bytes: 0,
-            total_net_bytes: 0,
-            has_breakpoint: false,
-            markers: HashSet::new(),
-        });
-        entry.associated_ticks.push(current_rip);
-        let hits = entry.associated_ticks.len() as u64;
-        if hits > core.max_intensity_found {
-            core.max_intensity_found = hits;
-        }
+    let bytes = std::slice::from_raw_parts(raw_buffer_ptr, buffer_length);
+    let json = lock(&ctx.core).ingest_frame(bytes, current_rip, eflags).to_json();
+    match CString::new(json) {
+        Ok(s) => s.into_raw(),
+        Err(_) => STATIC_FFI_ERROR.as_ptr() as *mut c_char,
     }
-
-    let branch_outcome =
-        BranchEvaluator::evaluate_execution_flow(memory_slice, current_rip, eflags);
-    let local_dict_matches =
-        MemoryScanner::scan_buffer(memory_slice, &core.hunting_dictionary);
-    let signature_hits = core.signature_db.evaluate_buffer(memory_slice);
-
-    let dict_labels: HashSet<&str> = local_dict_matches
-        .iter()
-        .map(|m| m.label.as_str())
-        .collect();
-    let has_network_io = dict_labels.contains("NET_URI_HTTP")
-        || dict_labels.contains("NET_URI_HTTPS");
-    let has_disk_io = dict_labels.contains("PE_MAGIC_HEADER");
-
-    let payload = serde_json::json!({
-        "status": "OK",
-        "tick": core.max_intensity_found,
-        "event": "STATE_SYNCHRONIZATION",
-        "execution_pointer": format!("{:#018X}", current_rip),
-        "hex_coords": {
-            "q": hex_coord.q,
-            "r": hex_coord.r
-        },
-        "branch_evaluation": format!("{:?}", branch_outcome),
-        "threat_signatures": {
-            "dictionary_hits": local_dict_matches.len(),
-            "dictionary_labels": local_dict_matches.iter().map(|m| &m.label).collect::<Vec<_>>(),
-            "signature_engine_hits": signature_hits
-        },
-        "io_activity": {
-            "disk_bytes": if has_disk_io { buffer_length as u64 } else { 0 },
-            "memory_bytes": buffer_length as u64,
-            "network_bytes": if has_network_io { buffer_length as u64 } else { 0 }
-        }
-    });
-
-    let json_string = CString::new(payload.to_string()).unwrap();
-    json_string.into_raw()
 }
 
-/// Frees a JSON string previously returned by `stave_ingest_frame`.
-/// Guards against double-freeing the static error string.
+/// Records host-observed I/O at `rip`: kind 0 = disk, 1 = network.
+/// Returns 0, or -1 for a null handle or unknown kind.
 ///
 /// # Safety
-/// `ptr` must be either null or a pointer returned by `stave_ingest_frame`.
+/// `context` must be a live pointer from `initialize_warlock_stave()`.
+#[no_mangle]
+pub unsafe extern "C" fn stave_record_io(context: *mut StaveCoreContext, rip: u64, kind: c_int, bytes: u64) -> c_int {
+    let Some(ctx) = context.as_ref() else { return -1 };
+    let kind = match kind {
+        0 => IoKind::Disk,
+        1 => IoKind::Network,
+        _ => return -1,
+    };
+    lock(&ctx.core).record_io(rip, kind, bytes);
+    0
+}
+
+/// Sets (non-zero) or clears (0) the breakpoint flag of the cell at `rip`.
+///
+/// # Safety
+/// `context` must be a live pointer from `initialize_warlock_stave()`.
+#[no_mangle]
+pub unsafe extern "C" fn stave_set_breakpoint(context: *mut StaveCoreContext, rip: u64, enabled: c_int) -> c_int {
+    let Some(ctx) = context.as_ref() else { return -1 };
+    lock(&ctx.core).set_breakpoint(rip, enabled != 0);
+    0
+}
+
+/// Frees a string returned by `stave_ingest_frame`. The static error
+/// string and null are ignored.
+///
+/// # Safety
+/// `ptr` must be null or a pointer returned by `stave_ingest_frame`, freed
+/// once.
 #[no_mangle]
 pub unsafe extern "C" fn free_stave_string(ptr: *mut c_char) {
     if !ptr.is_null() && ptr != STATIC_FFI_ERROR.as_ptr() as *mut c_char {
-        let _ = CString::from_raw(ptr);
+        drop(CString::from_raw(ptr));
     }
 }
 
-/// Destroys the core engine context and releases all resources.
+/// Stops the listener (if any) and frees the engine.
 ///
 /// # Safety
-/// `context` must be a valid pointer from `initialize_warlock_stave()`.
-/// Do not use the pointer after calling this function.
+/// `context` must come from `initialize_warlock_stave()`; do not use it
+/// afterwards.
 #[no_mangle]
 pub unsafe extern "C" fn destroy_warlock_stave(context: *mut StaveCoreContext) {
     if !context.is_null() {
-        let _ = Box::from_raw(
-            context as *mut Arc<Mutex<HexHeatmapEngine>>,
-        );
+        drop(Box::from_raw(context));
     }
 }
 
-
 // ============================================================================
-// JAVA NATIVE INTERFACE (JNI) EXTENSION
+// JNI (org.stave.WarlockStaveBridge)
 // ============================================================================
 
-/// Host integration entry point. Receives a DirectByteBuffer from the
-/// JVM containing raw instruction bytes, passes them through the core
-/// analysis pipeline, and returns a JSON telemetry string.
+fn jni_string(env: &mut JNIEnv, text: &str) -> jstring {
+    env.new_string(text).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+/// `private native long initializeWarlockStave();`
+#[no_mangle]
+pub extern "system" fn Java_org_stave_WarlockStaveBridge_initializeWarlockStave(
+    _env: JNIEnv,
+    _this: JObject,
+) -> jlong {
+    // SAFETY: no preconditions; the handle goes back to Java as a long.
+    unsafe { initialize_warlock_stave() as jlong }
+}
+
+/// `private native int startIpcListener(long ctx);`
 ///
 /// # Safety
-/// - `context_ptr` must be a valid pointer from `initializeWarlockStave()`.
-/// - `byte_buffer` must be a valid direct NIO ByteBuffer.
+/// `context_ptr` must be 0 or a live handle from initializeWarlockStave.
 #[no_mangle]
-pub unsafe extern "system" fn Java_org_stave_WarlockStaveBridge_staveIngestGhidraFrame(
-    env: JNIEnv,
-    _class: JClass,
+pub unsafe extern "system" fn Java_org_stave_WarlockStaveBridge_startIpcListener(
+    _env: JNIEnv,
+    _this: JObject,
+    context_ptr: jlong,
+) -> jint {
+    stave_start_ipc_listener(context_ptr as *mut StaveCoreContext)
+}
+
+/// `private native String staveIngestFrame(long ctx, ByteBuffer buf, long rip, int eflags);`
+/// The buffer must be a direct NIO buffer; bytes from its position to its
+/// limit are used.
+///
+/// # Safety
+/// `context_ptr` must be 0 or a live handle from initializeWarlockStave.
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_stave_WarlockStaveBridge_staveIngestFrame(
+    mut env: JNIEnv,
+    _this: JObject,
     context_ptr: jlong,
     byte_buffer: JObject,
     rip: jlong,
     eflags: jint,
 ) -> jstring {
-    if context_ptr == 0 || byte_buffer.is_null() {
-        return env
-            .new_string("{\"status\":\"ERROR\",\"message\":\"Null parameter in JNI link\"}")
-            .unwrap()
-            .into_raw();
+    let error = |env: &mut JNIEnv, msg: &str| {
+        jni_string(env, &serde_json::json!({"status": "ERROR", "message": msg}).to_string())
+    };
+    let Some(ctx) = (context_ptr as *mut StaveCoreContext).as_ref() else {
+        return error(&mut env, "null engine handle");
+    };
+    if byte_buffer.is_null() {
+        return error(&mut env, "null buffer");
     }
-
-    let jbb: jni::objects::JByteBuffer = byte_buffer.into();
-    let buffer_address = env.get_direct_buffer_address(&jbb).unwrap();
-    let buffer_capacity = env.get_direct_buffer_capacity(&jbb).unwrap();
-    let raw_memory_slice =
-        std::slice::from_raw_parts(buffer_address, buffer_capacity);
-
-    let res_ptr = stave_ingest_frame(
-        context_ptr as *mut StaveCoreContext,
-        raw_memory_slice.as_ptr(),
-        raw_memory_slice.len(),
-        rip as u64,
-        eflags as u32,
-    );
-    let cstr_result = CStr::from_ptr(res_ptr);
-    let output_string = env.new_string(cstr_result.to_str().unwrap()).unwrap();
-
-    free_stave_string(res_ptr);
-    output_string.into_raw()
+    let buffer = JByteBuffer::from(byte_buffer);
+    let (Ok(address), Ok(capacity)) =
+        (env.get_direct_buffer_address(&buffer), env.get_direct_buffer_capacity(&buffer))
+    else {
+        return error(&mut env, "buffer is not a direct ByteBuffer");
+    };
+    let position = env.call_method(&buffer, "position", "()I", &[]).and_then(|v| v.i());
+    let limit = env.call_method(&buffer, "limit", "()I", &[]).and_then(|v| v.i());
+    let (Ok(position), Ok(limit)) = (position, limit) else {
+        let _ = env.exception_clear();
+        return error(&mut env, "cannot read buffer position/limit");
+    };
+    let start = (position.max(0) as usize).min(capacity);
+    let end = (limit.max(0) as usize).clamp(start, capacity);
+    if address.is_null() || end == start {
+        return error(&mut env, "empty buffer");
+    }
+    let bytes = std::slice::from_raw_parts(address.add(start), end - start);
+    let json = lock(&ctx.core).ingest_frame(bytes, rip as u64, eflags as u32).to_json();
+    jni_string(&mut env, &json)
 }
 
-
-// ============================================================================
-// CROSS-PLATFORM SYSTEM INTELLIGENCE INTERFACES
-// ============================================================================
-
-/// Dispatches platform-specific telemetry hooks at engine startup.
-pub struct MultiplatformTelemetryHub;
-
-impl MultiplatformTelemetryHub {
-    pub fn start_native_hooks(&self) {
-        #[cfg(target_os = "linux")]
-        {
-            println!(
-                "[PLATFORM] Linux kernel environment. \
-                 Mounting raw eBPF context tracking frames."
-            );
-            // NOTE: LinuxEbpfEngine::spawn_kernel_hooks() requires
-            // elevated permissions. Callers who need kernel tracing
-            // should invoke it explicitly after confirming permissions.
-        }
-        #[cfg(target_os = "windows")]
-        {
-            println!(
-                "[PLATFORM] Windows environment. \
-                 Attaching Event Tracing for Windows (ETW) hooks."
-            );
-            unsafe { WindowsEtwEngine::spawn_windows_tap() };
-        }
-        #[cfg(target_os = "macos")]
-        {
-            println!(
-                "[PLATFORM] macOS environment. \
-                 Endpoint Security Framework consumers reserved."
-            );
-        }
-    }
+/// `private native void destroyWarlockStave(long ctx);`
+///
+/// # Safety
+/// `context_ptr` must be 0 or a live handle, destroyed once.
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_stave_WarlockStaveBridge_destroyWarlockStave(
+    _env: JNIEnv,
+    _this: JObject,
+    context_ptr: jlong,
+) {
+    destroy_warlock_stave(context_ptr as *mut StaveCoreContext)
 }
-
 
 // ============================================================================
 // STATE DECAY SYSTEM
 // ============================================================================
 
-/// Default number of frames a highlight persists before fading.
-/// At 60 FPS this gives roughly 2 seconds of visible highlight.
+/// Frames a highlight stays visible; about 2 seconds at 60 FPS.
 const DEFAULT_HIGHLIGHT_TTL: u8 = 120;
 
-/// Tracks a single register's mutation state and its decay counter.
 #[derive(Debug, Clone)]
 pub struct RegisterHighlight {
     pub register_name: String,
@@ -1164,7 +1354,6 @@ pub struct RegisterHighlight {
     pub frames_remaining: u8,
 }
 
-/// Tracks a single memory byte's mutation state and its decay counter.
 #[derive(Debug, Clone)]
 pub struct MemoryHighlight {
     pub address: u64,
@@ -1173,11 +1362,17 @@ pub struct MemoryHighlight {
     pub frames_remaining: u8,
 }
 
-/// Manages all active highlights and drives the per-frame decay cycle.
+/// Highlights for changed registers and bytes, fading one step per frame.
 pub struct StateDecayEngine {
     pub register_highlights: HashMap<String, RegisterHighlight>,
     pub memory_highlights: HashMap<u64, MemoryHighlight>,
     pub highlight_ttl: u8,
+}
+
+impl Default for StateDecayEngine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl StateDecayEngine {
@@ -1189,16 +1384,12 @@ impl StateDecayEngine {
         }
     }
 
-    pub fn mark_register_mutated(
-        &mut self,
-        name: &str,
-        old_val: u64,
-        new_val: u64,
-    ) {
+    pub fn mark_register_mutated(&mut self, name: &str, old_val: u64, new_val: u64) {
+        let key = name.to_uppercase();
         self.register_highlights.insert(
-            name.to_uppercase(),
+            key.clone(),
             RegisterHighlight {
-                register_name: name.to_uppercase(),
+                register_name: key,
                 old_value: old_val,
                 new_value: new_val,
                 frames_remaining: self.highlight_ttl,
@@ -1206,47 +1397,32 @@ impl StateDecayEngine {
         );
     }
 
-    pub fn mark_memory_mutated(
-        &mut self,
-        address: u64,
-        old_byte: u8,
-        new_byte: u8,
-    ) {
+    pub fn mark_memory_mutated(&mut self, address: u64, old_byte: u8, new_byte: u8) {
         self.memory_highlights.insert(
             address,
-            MemoryHighlight {
-                address,
-                old_byte,
-                new_byte,
-                frames_remaining: self.highlight_ttl,
-            },
+            MemoryHighlight { address, old_byte, new_byte, frames_remaining: self.highlight_ttl },
         );
     }
 
-    /// Advances the decay clock by one frame. Returns the set of
-    /// register names and memory addresses that expired this tick.
+    /// Advances one frame. Returns the registers and addresses whose
+    /// highlight expired.
     pub fn tick(&mut self) -> (Vec<String>, Vec<u64>) {
         let mut expired_registers = Vec::new();
         let mut expired_memory = Vec::new();
 
-        self.register_highlights.retain(|name, highlight| {
-            highlight.frames_remaining = highlight.frames_remaining.saturating_sub(1);
-            if highlight.frames_remaining == 0 {
+        self.register_highlights.retain(|name, h| {
+            h.frames_remaining = h.frames_remaining.saturating_sub(1);
+            if h.frames_remaining == 0 {
                 expired_registers.push(name.clone());
-                false
-            } else {
-                true
             }
+            h.frames_remaining > 0
         });
-
-        self.memory_highlights.retain(|addr, highlight| {
-            highlight.frames_remaining = highlight.frames_remaining.saturating_sub(1);
-            if highlight.frames_remaining == 0 {
+        self.memory_highlights.retain(|addr, h| {
+            h.frames_remaining = h.frames_remaining.saturating_sub(1);
+            if h.frames_remaining == 0 {
                 expired_memory.push(*addr);
-                false
-            } else {
-                true
             }
+            h.frames_remaining > 0
         });
 
         (expired_registers, expired_memory)
@@ -1261,18 +1437,16 @@ impl StateDecayEngine {
     }
 }
 
-
 // ============================================================================
-// SHELLCODE SENTINEL (HEAP PERMISSION TRANSITION MONITOR)
+// SHELLCODE SENTINEL (memory permission transitions)
 // ============================================================================
+//
+// The typical shellcode indicator is a page going from writable to
+// executable: legitimate code rarely writes to memory it then runs. The
+// sentinel compares successive /proc/<pid>/maps snapshots by address
+// overlap, so an mprotect that splits a mapping is still caught.
 
-/// Watches runtime memory segment permissions for transitions that
-/// indicate shellcode injection or JIT-spray attacks. The canonical
-/// indicator is a page transitioning from writable (RW-) to executable
-/// (R-X or RWX) — legitimate code does not write to executable memory
-/// at runtime.
-
-/// Describes a tracked memory region and its observed permission state.
+/// A memory region and its observed permission state.
 #[derive(Debug, Clone)]
 pub struct TrackedMemoryRegion {
     pub start_address: u64,
@@ -1283,7 +1457,12 @@ pub struct TrackedMemoryRegion {
     pub last_transition_kind: Option<PermissionTransition>,
 }
 
-/// The kind of permission transition that was detected.
+impl TrackedMemoryRegion {
+    fn overlaps(&self, other: &TrackedMemoryRegion) -> bool {
+        self.start_address < other.end_address && other.start_address < self.end_address
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionTransition {
     WriteAddedToExecutable,
@@ -1291,7 +1470,6 @@ pub enum PermissionTransition {
     ExecuteRemoved,
 }
 
-/// A shellcode sentinel alert event.
 #[derive(Debug, Clone)]
 pub struct ShellcodeAlert {
     pub pid: u32,
@@ -1300,7 +1478,8 @@ pub struct ShellcodeAlert {
     pub timestamp: std::time::Instant,
 }
 
-/// The sentinel engine that monitors memory permission transitions.
+/// Watches processes for suspicious permission transitions.
+#[derive(Default)]
 pub struct ShellcodeSentinel {
     previous_snapshots: HashMap<u32, Vec<TrackedMemoryRegion>>,
     pub active_alerts: Vec<ShellcodeAlert>,
@@ -1308,56 +1487,33 @@ pub struct ShellcodeSentinel {
 
 impl ShellcodeSentinel {
     pub fn new() -> Self {
-        Self {
-            previous_snapshots: HashMap::new(),
-            active_alerts: Vec::new(),
-        }
+        Self::default()
     }
 
-    /// Parses /proc/<pid>/maps into tracked memory regions.
-    fn parse_proc_maps(pid: u32) -> Vec<TrackedMemoryRegion> {
-        let mut regions = Vec::new();
-        let maps_path = format!("/proc/{}/maps", pid);
-        if let Ok(content) = std::fs::read_to_string(&maps_path) {
-            for line in content.lines() {
+    /// Parses the text of a /proc/<pid>/maps file.
+    pub fn parse_maps(content: &str) -> Vec<TrackedMemoryRegion> {
+        content
+            .lines()
+            .filter_map(|line| {
                 let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() < 2 {
-                    continue;
-                }
-                let addrs: Vec<&str> = parts[0].split('-').collect();
-                if addrs.len() != 2 {
-                    continue;
-                }
-                let start = u64::from_str_radix(addrs[0], 16).unwrap_or(0);
-                let end = u64::from_str_radix(addrs[1], 16).unwrap_or(0);
-                let pathname = if parts.len() >= 6 {
-                    Some(parts[5..].join(" "))
-                } else {
-                    None
-                };
-                regions.push(TrackedMemoryRegion {
-                    start_address: start,
-                    end_address: end,
-                    permissions: parts[1].to_string(),
-                    pathname,
+                let (start, end) = parts.first()?.split_once('-')?;
+                Some(TrackedMemoryRegion {
+                    start_address: u64::from_str_radix(start, 16).ok()?,
+                    end_address: u64::from_str_radix(end, 16).ok()?,
+                    permissions: parts.get(1)?.to_string(),
+                    pathname: (parts.len() >= 6).then(|| parts[5..].join(" ")),
                     transition_count: 0,
                     last_transition_kind: None,
-                });
-            }
-        }
-        regions
+                })
+            })
+            .collect()
     }
 
-    /// Compares two permission strings and returns the transition
-    /// kind if a suspicious change is detected.
-    fn detect_suspicious_transition(
-        old_perms: &str,
-        new_perms: &str,
-    ) -> Option<PermissionTransition> {
-        let old_w = old_perms.chars().nth(1).unwrap_or('-') == 'w';
-        let old_x = old_perms.chars().nth(2).unwrap_or('-') == 'x';
-        let new_w = new_perms.chars().nth(1).unwrap_or('-') == 'w';
-        let new_x = new_perms.chars().nth(2).unwrap_or('-') == 'x';
+    /// The transition between two permission strings, if suspicious.
+    pub fn detect_suspicious_transition(old_perms: &str, new_perms: &str) -> Option<PermissionTransition> {
+        let bit = |p: &str, i: usize, c: u8| p.as_bytes().get(i) == Some(&c);
+        let (old_w, old_x) = (bit(old_perms, 1, b'w'), bit(old_perms, 2, b'x'));
+        let (new_w, new_x) = (bit(new_perms, 1, b'w'), bit(new_perms, 2, b'x'));
 
         if !old_x && new_x && (new_w || old_w) {
             return Some(PermissionTransition::ExecuteAddedToWritable);
@@ -1371,55 +1527,47 @@ impl ShellcodeSentinel {
         None
     }
 
-    /// Takes a fresh snapshot of the target process's memory map,
-    /// compares against the previous snapshot, and fires alerts.
-    pub fn scan_process(&mut self, pid: u32) {
-        let current_regions = Self::parse_proc_maps(pid);
-        let previous = self
-            .previous_snapshots
-            .entry(pid)
-            .or_insert_with(Vec::new);
-
-        for curr in &current_regions {
-            for prev in previous.iter_mut() {
-                if curr.start_address == prev.start_address
-                    && curr.end_address == prev.end_address
-                {
-                    if let Some(transition) =
-                        Self::detect_suspicious_transition(
-                            &prev.permissions,
-                            &curr.permissions,
-                        )
-                    {
-                        prev.transition_count += 1;
-                        prev.last_transition_kind = Some(transition.clone());
-                        prev.permissions = curr.permissions.clone();
-
-                        self.active_alerts.push(ShellcodeAlert {
-                            pid,
-                            region: prev.clone(),
-                            transition,
-                            timestamp: std::time::Instant::now(),
-                        });
-                    } else {
-                        prev.permissions = curr.permissions.clone();
-                    }
+    /// Compares a new snapshot against the previous one of the same pid
+    /// and records alerts. Returns how many alerts were added.
+    pub fn observe(&mut self, pid: u32, mut current: Vec<TrackedMemoryRegion>) -> usize {
+        let before = self.active_alerts.len();
+        if let Some(previous) = self.previous_snapshots.get(&pid) {
+            for curr in current.iter_mut() {
+                let overlapping: Vec<&TrackedMemoryRegion> = previous.iter().filter(|p| p.overlaps(curr)).collect();
+                for prev in overlapping {
+                    curr.transition_count = curr.transition_count.max(prev.transition_count);
+                    let Some(transition) = Self::detect_suspicious_transition(&prev.permissions, &curr.permissions)
+                    else {
+                        continue;
+                    };
+                    curr.transition_count += 1;
+                    curr.last_transition_kind = Some(transition.clone());
+                    self.active_alerts.push(ShellcodeAlert {
+                        pid,
+                        region: curr.clone(),
+                        transition,
+                        timestamp: std::time::Instant::now(),
+                    });
                     break;
                 }
             }
         }
-
-        *previous = current_regions;
+        self.previous_snapshots.insert(pid, current);
+        self.active_alerts.len() - before
     }
 
-    /// Clears alerts older than the given duration.
-    pub fn expire_old_alerts(&mut self, max_age: std::time::Duration) {
+    /// Takes a fresh snapshot of /proc/<pid>/maps and compares it.
+    pub fn scan_process(&mut self, pid: u32) -> usize {
+        let content = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
+        self.observe(pid, Self::parse_maps(&content))
+    }
+
+    /// Drops alerts older than `max_age`.
+    pub fn expire_old_alerts(&mut self, max_age: Duration) {
         let now = std::time::Instant::now();
-        self.active_alerts
-            .retain(|a| now.duration_since(a.timestamp) < max_age);
+        self.active_alerts.retain(|a| now.duration_since(a.timestamp) < max_age);
     }
 }
-
 
 // ============================================================================
 // UNIT TESTS
@@ -1428,112 +1576,205 @@ impl ShellcodeSentinel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CStr;
+
+    fn eval(bytes: &[u8], rip: u64, flags: u32) -> BranchOutcome {
+        BranchEvaluator::evaluate_execution_flow(bytes, rip, flags)
+    }
 
     #[test]
     fn test_branch_evaluator_unconditional_jmp() {
-        // EB 05 = jmp rel8 +5
-        let bytes = [0xEB, 0x05];
-        let result = BranchEvaluator::evaluate_execution_flow(&bytes, 0x1000, 0);
+        assert_eq!(eval(&[0xEB, 0x05], 0x1000, 0), BranchOutcome::Unconditional { target_address: 0x1007 });
+    }
+
+    #[test]
+    fn test_branch_evaluator_conditional_je() {
+        assert_eq!(eval(&[0x74, 0x05], 0x2000, ZF), BranchOutcome::ConditionMet { target_address: 0x2007 });
+        assert_eq!(eval(&[0x74, 0x05], 0x2000, 0), BranchOutcome::ConditionNotMet);
+    }
+
+    /// Every short Jcc opcode 0x70..0x7F against the SDM condition.
+    #[test]
+    fn every_jcc_condition_follows_the_flags() {
+        // (opcode, expected outcome given CF, PF, ZF, SF, OF)
+        type Condition = fn(bool, bool, bool, bool, bool) -> bool;
+        let table: [(u8, Condition); 16] = [
+            (0x70, |_, _, _, _, of| of),
+            (0x71, |_, _, _, _, of| !of),
+            (0x72, |cf, _, _, _, _| cf),
+            (0x73, |cf, _, _, _, _| !cf),
+            (0x74, |_, _, zf, _, _| zf),
+            (0x75, |_, _, zf, _, _| !zf),
+            (0x76, |cf, _, zf, _, _| cf || zf),
+            (0x77, |cf, _, zf, _, _| !cf && !zf),
+            (0x78, |_, _, _, sf, _| sf),
+            (0x79, |_, _, _, sf, _| !sf),
+            (0x7A, |_, pf, _, _, _| pf),
+            (0x7B, |_, pf, _, _, _| !pf),
+            (0x7C, |_, _, _, sf, of| sf != of),
+            (0x7D, |_, _, _, sf, of| sf == of),
+            (0x7E, |_, _, zf, sf, of| zf || sf != of),
+            (0x7F, |_, _, zf, sf, of| !zf && sf == of),
+        ];
+        for (opcode, expected) in table {
+            for flags in 0u32..32 {
+                let (cf, pf, zf, sf, of) =
+                    (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0, flags & 8 != 0, flags & 16 != 0);
+                let eflags = [(cf, CF), (pf, PF), (zf, ZF), (sf, SF), (of, OF)]
+                    .iter()
+                    .filter(|(on, _)| *on)
+                    .fold(0x202, |acc, (_, bit)| acc | bit);
+                let got = eval(&[opcode, 0x10], 0x4000, eflags);
+                let want = if expected(cf, pf, zf, sf, of) {
+                    BranchOutcome::ConditionMet { target_address: 0x4012 }
+                } else {
+                    BranchOutcome::ConditionNotMet
+                };
+                assert_eq!(got, want, "opcode {opcode:#04x} eflags {eflags:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn near_jcc_call_indirect_and_loop() {
+        // 0F 8F rel32 = jg near
         assert_eq!(
-            result,
-            BranchOutcome::Unconditional { target_address: 0x1007 }
+            eval(&[0x0F, 0x8F, 0x10, 0, 0, 0], 0x1000, 0x202),
+            BranchOutcome::ConditionMet { target_address: 0x1016 }
         );
+        assert_eq!(eval(&[0xE8, 0, 0, 0, 0], 0x1000, 0), BranchOutcome::Unconditional { target_address: 0x1005 });
+        assert_eq!(eval(&[0xFF, 0xE0], 0x1000, 0), BranchOutcome::Indirect, "jmp rax");
+        assert_eq!(eval(&[0xFF, 0xD0], 0x1000, 0), BranchOutcome::Indirect, "call rax");
+        assert_eq!(eval(&[0xC3], 0x1000, 0), BranchOutcome::Indirect, "ret");
+        assert_eq!(eval(&[0xE2, 0xFE], 0x1000, 0), BranchOutcome::DependsOnRcx { target_address: 0x1000 });
+        assert_eq!(eval(&[0x48, 0x31, 0xC0], 0x3000, 0), BranchOutcome::NonControlFlow);
+        assert_eq!(eval(&[], 0x4000, 0), BranchOutcome::NonControlFlow);
+        let _ = eval(&[0u8; 20], 0x5000, 0); // never reads past 15 bytes
     }
 
     #[test]
-    fn test_branch_evaluator_conditional_je_taken() {
-        // 74 05 = je +5, with ZF=1
-        let bytes = [0x74, 0x05];
-        let result = BranchEvaluator::evaluate_execution_flow(&bytes, 0x2000, 1 << 6);
-        assert_eq!(
-            result,
-            BranchOutcome::ConditionMet { target_address: 0x2007 }
-        );
+    fn side_effects_include_implicit_writes() {
+        let scope = ScopeEngine::new();
+        let push = scope.predict_side_effects(&[0x50], 0x1000); // push rax
+        assert_eq!(push.written_registers, vec!["RSP"]);
+        assert!(push.memory_writes.is_empty(), "stack address needs RSP");
+        assert!(!push.flags_modified);
+
+        let mul = scope.predict_side_effects(&[0x48, 0xF7, 0xE1], 0x1000); // mul rcx
+        assert!(mul.written_registers.contains(&"RAX".to_string()));
+        assert!(mul.written_registers.contains(&"RDX".to_string()));
+        assert!(mul.flags_modified);
+
+        let mov = scope.predict_side_effects(&[0x48, 0x89, 0xC3], 0x1000); // mov rbx, rax
+        assert_eq!(mov.written_registers, vec!["RBX"]);
+        assert!(!mov.flags_modified, "mov leaves RFLAGS alone");
+
+        // mov [rip+0x10], eax at 0x1000 (6 bytes) writes 0x1016
+        let rel = scope.predict_side_effects(&[0x89, 0x05, 0x10, 0, 0, 0], 0x1000);
+        assert_eq!(rel.memory_writes, vec![0x1016]);
+        // mov [rbx+0x10], eax: address depends on RBX, so none is claimed
+        let based = scope.predict_side_effects(&[0x89, 0x43, 0x10], 0x1000);
+        assert!(based.memory_writes.is_empty());
     }
 
     #[test]
-    fn test_branch_evaluator_conditional_je_not_taken() {
-        // 74 05 = je +5, with ZF=0
-        let bytes = [0x74, 0x05];
-        let result = BranchEvaluator::evaluate_execution_flow(&bytes, 0x2000, 0);
-        assert_eq!(result, BranchOutcome::ConditionNotMet);
+    fn ingest_frame_reports_and_marks_loops() {
+        let mut engine = HexHeatmapEngine::new();
+        engine.scope.register_function("main".into(), 0x1000, 0x1100);
+        let r = engine.ingest_frame(&[0x48, 0x31, 0xC0], 0x1000, 0x202);
+        assert_eq!(r.instruction.as_deref(), Some("xor rax, rax"));
+        assert_eq!((r.frame, r.length, r.cell_hits), (1, 3, 1));
+        assert_eq!(r.scope, "main");
+        assert!(r.side_effects.flags_modified);
+
+        // jmp back to 0x1000 (EB F9 at 0x1005), then 0x1000 again: loop body
+        engine.ingest_frame(&[0xEB, 0xF9], 0x1005, 0x202);
+        let again = engine.ingest_frame(&[0x48, 0x31, 0xC0], 0x1000, 0x202);
+        assert_eq!(again.cell_hits, 2);
+        let cell = &engine.cell_matrix[&HexCoordinate::for_rip(0x1000)];
+        assert!(cell.markers.contains(&TimelineSemanticMarker::InsideLoop));
+        assert_eq!(engine.max_intensity_found, 2);
+
+        let json: serde_json::Value = serde_json::from_str(&again.to_json()).unwrap();
+        assert_eq!(json["branch"]["kind"], "NonControlFlow");
+        assert_eq!(json["hex_coords"]["q"], 0);
+        assert_eq!(json["rip"], "0x0000000000001000");
     }
 
     #[test]
-    fn test_branch_evaluator_non_control_flow() {
-        // 48 31 C0 = xor rax, rax
-        let bytes = [0x48, 0x31, 0xC0];
-        let result = BranchEvaluator::evaluate_execution_flow(&bytes, 0x3000, 0);
-        assert_eq!(result, BranchOutcome::NonControlFlow);
+    fn filters_use_host_reported_io_and_breakpoints() {
+        let mut engine = HexHeatmapEngine::new();
+        engine.ingest_frame(&[0x90], 0x2000, 0);
+        engine.record_io(0x2000, IoKind::Network, 1000);
+        engine.active_filter_mask = 0b1000;
+        let coord = HexCoordinate::for_rip(0x2000);
+        assert!(!engine.is_cell_visible(&engine.cell_matrix[&coord]));
+        engine.record_io(0x2000, IoKind::Network, 4000);
+        assert!(engine.is_cell_visible(&engine.cell_matrix[&coord]));
+        engine.active_filter_mask = 0b1010;
+        assert!(!engine.is_cell_visible(&engine.cell_matrix[&coord]));
+        engine.set_breakpoint(0x2000, true);
+        assert!(engine.is_cell_visible(&engine.cell_matrix[&coord]));
     }
 
     #[test]
-    fn test_branch_evaluator_empty_buffer() {
-        let result = BranchEvaluator::evaluate_execution_flow(&[], 0x4000, 0);
-        assert_eq!(result, BranchOutcome::NonControlFlow);
-    }
-
-    #[test]
-    fn test_branch_evaluator_15_byte_clamp() {
-        // Should not panic even with a 20-byte buffer
-        let bytes = [0u8; 20];
-        let _ = BranchEvaluator::evaluate_execution_flow(&bytes, 0x5000, 0);
-    }
-
-    #[test]
-    fn test_dictionary_scanner_finds_http() {
+    fn test_dictionary_scanner() {
         let rules = DictionaryRule::get_default_hunting_library();
-        let buffer = b"GET http://example.com HTTP/1.1";
-        let matches = MemoryScanner::scan_buffer(buffer, &rules);
-        assert!(matches.iter().any(|m| m.label == "NET_URI_HTTP"));
-    }
-
-    #[test]
-    fn test_dictionary_scanner_empty_buffer() {
-        let rules = DictionaryRule::get_default_hunting_library();
-        let matches = MemoryScanner::scan_buffer(&[], &rules);
-        assert!(matches.is_empty());
+        let matches = MemoryScanner::scan_buffer(b"GET http://example.com HTTP/1.1", &rules);
+        assert!(matches.iter().any(|m| m.label == "NET_URI_HTTP" && m.start_offset == 4));
+        assert!(MemoryScanner::scan_buffer(&[], &rules).is_empty());
     }
 
     #[test]
     fn test_signature_db_load_and_evaluate() {
         let mut db = SignatureDatabaseEngine::new();
         db.load_default_heuristics();
-        assert!(db.active_rules_count > 0);
-
-        let buffer = b"UPX0";
-        let hits = db.evaluate_buffer(buffer);
-        assert!(hits.iter().any(|h| h.contains("SIG_UPX_PACKED")));
+        assert_eq!(db.active_rules_count, 4);
+        assert_eq!(db.evaluate_buffer(b"..UPX0..UPX0"), vec!["[builtin] SIG_UPX_PACKED (severity: 1)"]);
     }
 
     #[test]
-    fn test_structural_diff_insertion() {
-        let baseline = [(0x1000u64, 5u8), (0x1005u64, 3u8)];
-        let current = [(0x1000u64, 5u8), (0x1005u64, 3u8), (0x2000u64, 7u8)];
-        let diffs = calculate_structural_diff(&baseline, &current);
-        assert!(diffs.iter().any(|d| d.status == DiffStatus::Inserted));
-    }
-
-    #[test]
-    fn test_structural_diff_modification() {
-        let baseline = [(0x1000u64, 5u8)];
-        let current = [(0x1000u64, 7u8)];
-        let diffs = calculate_structural_diff(&baseline, &current);
+    fn test_structural_diff() {
+        let diffs = calculate_structural_diff(&[(0x1000, 5), (0x1005, 3)], &[(0x1000, 5), (0x1005, 3), (0x2000, 7)]);
         assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].status, DiffStatus::Inserted);
+        let diffs = calculate_structural_diff(&[(0x1000, 5)], &[(0x1000, 7)]);
         assert_eq!(diffs[0].status, DiffStatus::Modified);
+        let diffs = calculate_structural_diff(&[(0x1000, 5)], &[]);
+        assert_eq!(diffs[0].status, DiffStatus::Deleted);
+    }
+
+    fn sec(name: &str, off: u64, size: u64) -> BinarySectionBoundary {
+        BinarySectionBoundary { name: name.into(), virtual_address: 0, file_offset: off, size }
     }
 
     #[test]
-    fn test_shannon_entropy_uniform() {
-        let buffer = [0u8; 256];
-        let entropy = crate::polymorphic_ipc::calculate_shannon_entropy(&buffer);
-        assert_eq!(entropy, 0);
+    fn section_diff_covers_tails_and_size_changes() {
+        // .text: 20 bytes in A, 24 in B, last byte of A changed
+        let mut a = vec![0u8; 20];
+        a[19] = 1;
+        let b = vec![0u8; 24];
+        let lines = calculate_section_aware_diff(&a, &b, &[sec(".text", 0, 20)], &[sec(".text", 0, 24)]);
+        assert_eq!(lines.len(), 1, "row 0 is identical, row 16 differs");
+        let row = &lines[0];
+        assert_eq!(row.file_a_offset, 16);
+        assert_eq!(row.per_byte_status[3], DiffStatus::Modified);
+        assert_eq!(&row.per_byte_status[4..], &[DiffStatus::Inserted; 4]);
+
+        // a section only in A is Deleted throughout
+        let lines = calculate_section_aware_diff(&[7u8; 8], &[], &[sec(".old", 0, 8)], &[]);
+        assert_eq!(lines[0].per_byte_status, vec![DiffStatus::Deleted; 8]);
+        // and one only in B is Inserted
+        let lines = calculate_section_aware_diff(&[], &[7u8; 3], &[], &[sec(".new", 0, 3)]);
+        assert_eq!(lines[0].per_byte_status, vec![DiffStatus::Inserted; 3]);
     }
 
     #[test]
-    fn test_shannon_entropy_empty() {
-        let entropy = crate::polymorphic_ipc::calculate_shannon_entropy(&[]);
-        assert_eq!(entropy, 0);
+    fn test_shannon_entropy() {
+        assert_eq!(calculate_shannon_entropy(&[0u8; 256]), 0);
+        assert_eq!(calculate_shannon_entropy(&[]), 0);
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(calculate_shannon_entropy(&all), 100);
     }
 
     #[test]
@@ -1541,8 +1782,6 @@ mod tests {
         let mut engine = StateDecayEngine::new();
         engine.mark_register_mutated("RAX", 0, 1);
         assert!(engine.is_register_highlighted("rax"));
-
-        // Decay until expired
         for _ in 0..DEFAULT_HIGHLIGHT_TTL {
             engine.tick();
         }
@@ -1553,25 +1792,126 @@ mod tests {
     fn test_scope_engine_function_boundary() {
         let mut scope = ScopeEngine::new();
         scope.register_function("main".to_string(), 0x1000, 0x1100);
-
         scope.update_scope_for_rip(0x1050);
-        match scope.current_tier {
-            ScopeTier::Local { ref function_name, .. } => {
-                assert_eq!(function_name, "main");
-            }
-            _ => panic!("Expected Local scope"),
-        }
-
+        assert_eq!(scope.current_tier, ScopeTier::Local { function_name: "main".into(), start_rip: 0x1000 });
         scope.update_scope_for_rip(0x2000);
         assert_eq!(scope.current_tier, ScopeTier::Global);
     }
 
     #[test]
-    fn test_pixel_to_axial_roundtrip() {
+    fn test_pixel_to_axial_center() {
         let engine = HexHeatmapEngine::new();
-        // Center pixel should map to (0, 0)
-        let coord = engine.pixel_to_axial(0.0, 0.0, 18.0, 0.0, 0.0);
-        assert_eq!(coord.q, 0);
-        assert_eq!(coord.r, 0);
+        assert_eq!(engine.pixel_to_axial(0.0, 0.0, 18.0, 0.0, 0.0), HexCoordinate { q: 0, r: 0 });
+    }
+
+    #[test]
+    fn sentinel_catches_split_mapping() {
+        let mut s = ShellcodeSentinel::new();
+        s.observe(1, ShellcodeSentinel::parse_maps("1000-3000 rw-p 00000000 00:00 0\n"));
+        // mprotect(0x2000, 0x1000, RWX) splits the region
+        let added = s.observe(
+            1,
+            ShellcodeSentinel::parse_maps("1000-2000 rw-p 00000000 00:00 0\n2000-3000 rwxp 00000000 00:00 0\n"),
+        );
+        assert_eq!(added, 1);
+        assert_eq!(s.active_alerts[0].region.start_address, 0x2000);
+        assert_eq!(s.active_alerts[0].transition, PermissionTransition::ExecuteAddedToWritable);
+        // unchanged next time: no new alert
+        assert_eq!(
+            s.observe(1, ShellcodeSentinel::parse_maps("1000-2000 rw-p 0 0 0\n2000-3000 rwxp 0 0 0\n")),
+            0
+        );
+    }
+
+    #[test]
+    fn frame_payload_roundtrip() {
+        let p = FramePayload::new(0x7FFF_F7A0_1000, 0x246, &[0x48, 0x31, 0xC0]);
+        let wire = p.encode();
+        assert_eq!(wire.len(), 31);
+        let back = FramePayload::decode(&wire);
+        assert_eq!(back, p);
+        assert_eq!(back.instruction(), &[0x48, 0x31, 0xC0]);
+    }
+
+    #[test]
+    fn ipc_listener_answers_frames_over_unix_socket() {
+        use std::io::{BufRead, BufReader};
+        let dir = std::env::temp_dir().join(format!("stave-ipc-test-{}", std::process::id()));
+        let path = dir.join("s.sock");
+        let core = Arc::new(Mutex::new(HexHeatmapEngine::new()));
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen2 = seen.clone();
+        let handle = HybridIpcOrchestrator::launch(
+            core.clone(),
+            IpcTransport::UnixSocket(path.clone()),
+            Some(Arc::new(move |j: &str| lock(&seen2).push(j.to_string()))),
+        )
+        .unwrap();
+        // a second listener on the same live socket is refused
+        let second = HybridIpcOrchestrator::launch(core.clone(), IpcTransport::UnixSocket(path.clone()), None);
+        assert_eq!(second.err().map(|e| e.kind()), Some(ErrorKind::AddrInUse));
+
+        let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        client.write_all(&FramePayload::new(0x1000, ZF, &[0x74, 0x05]).encode()).unwrap();
+        let mut line = String::new();
+        BufReader::new(client.try_clone().unwrap()).read_line(&mut line).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(json["branch"]["kind"], "ConditionMet");
+        assert_eq!(json["branch"]["target_address"], 0x1007);
+        assert_eq!(lock(&core).frames_ingested, 1);
+        assert_eq!(lock(&seen).len(), 1);
+        drop(client);
+        drop(handle);
+        assert!(!path.exists(), "socket removed on drop");
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn ipc_tcp_listener_is_loopback_only() {
+        let core = Arc::new(Mutex::new(HexHeatmapEngine::new()));
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let _handle = HybridIpcOrchestrator::launch(core, IpcTransport::TcpLoopback(port), None).unwrap();
+        let listening = std::fs::read_to_string("/proc/net/tcp").unwrap();
+        let local = format!("0100007F:{port:04X}");
+        let any = format!("00000000:{port:04X}");
+        assert!(listening.contains(&local));
+        assert!(!listening.contains(&any));
+    }
+
+    #[test]
+    fn stale_socket_replaced_but_regular_file_kept() {
+        let dir = std::env::temp_dir().join(format!("stave-bind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("not-a-socket");
+        std::fs::write(&file, b"keep me").unwrap();
+        assert_eq!(bind_unix(&file).err().map(|e| e.kind()), Some(ErrorKind::AlreadyExists));
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep me");
+
+        let sock = dir.join("stale.sock");
+        drop(std::os::unix::net::UnixListener::bind(&sock).unwrap()); // leaves a dead socket file
+        assert!(bind_unix(&sock).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c_abi_roundtrip_without_listener() {
+        unsafe {
+            let ctx = initialize_warlock_stave();
+            let bytes = [0x0F, 0x84, 0x10, 0, 0, 0];
+            let out = stave_ingest_frame(ctx, bytes.as_ptr(), bytes.len(), 0x7FF6, 0x246);
+            let json: serde_json::Value = serde_json::from_str(CStr::from_ptr(out).to_str().unwrap()).unwrap();
+            assert_eq!(json["branch"]["kind"], "ConditionMet");
+            assert_eq!(json["instruction"], "je near 0x800c");
+            free_stave_string(out);
+            let err = stave_ingest_frame(ctx, std::ptr::null(), 0, 0, 0);
+            assert!(CStr::from_ptr(err).to_str().unwrap().contains("ERROR"));
+            free_stave_string(err); // ignored, static
+            assert_eq!(stave_record_io(ctx, 0x7FF6, 9, 1), -1);
+            assert_eq!(stave_set_breakpoint(ctx, 0x7FF6, 1), 0);
+            assert_eq!(stave_start_ipc_listener(std::ptr::null_mut()), -1);
+            destroy_warlock_stave(ctx);
+        }
     }
 }

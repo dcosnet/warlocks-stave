@@ -1,5 +1,5 @@
 // ============================================================================
-// WARLOCK'S STAVE: Presentation Engine + Interactive Graph View (v7.1.3)
+// WARLOCK'S STAVE: workspace UI and interactive graph view
 // ============================================================================
 
 use egui::{Color32, Pos2, Rect, Stroke, Ui, Vec2, Shape, RichText, Align2, TextureHandle, TextureOptions};
@@ -14,14 +14,16 @@ fn decode_png(bytes: &[u8]) -> Result<egui::ColorImage, image::ImageError> {
     Ok(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
 }
 
-use crate::{HardwareFirmwareAnalyzer, IPC_STATE_MATRIX, SQRT_3};
+use crate::{AdvancedPlatformAuditor, AdvancedTelemetryEvent, IPC_STATE_MATRIX, SQRT_3};
+
+/// How often the firmware audit is repeated while the UI runs.
+const FIRMWARE_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
 
 // ---------------------------------------------------------------------------
 // Crow grid constants
 // ---------------------------------------------------------------------------
 const CROW_SPACING: f32 = 30.0;
 const COLOR_BG_DARK: Color32 = Color32::from_rgb(10, 10, 12);
-const COLOR_GRID_LINE: Color32 = Color32::from_rgb(30, 30, 35);
 const COLOR_HEX_HOVER: Color32 = Color32::from_rgb(0, 255, 200);
 const COLOR_HEX_MUTATED: Color32 = Color32::from_rgb(255, 45, 85);
 const COLOR_TEXT_NEON: Color32 = Color32::from_rgb(0, 230, 180);
@@ -142,6 +144,12 @@ pub struct GraphViewData {
     pub active: bool,
 }
 
+impl Default for GraphViewData {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl GraphViewData {
     pub fn new() -> Self {
         Self {
@@ -166,43 +174,30 @@ pub struct WarlockAppWorkspace {
     pub disassembly_buffer: Vec<(u64, String, String)>,
     pub graph: GraphViewData,
     crow_texture: Option<TextureHandle>,
+    firmware_events: Vec<AdvancedTelemetryEvent>,
+    firmware_checked: Option<std::time::Instant>,
+}
+
+impl Default for WarlockAppWorkspace {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl WarlockAppWorkspace {
+    /// An empty workspace; the host fills cells, registers and the
+    /// disassembly buffer as frames arrive.
     pub fn new() -> Self {
-        let mut app = Self {
+        Self {
             cell_database: HashMap::new(),
             active_hovered_coord: None,
             register_states: HashMap::new(),
             disassembly_buffer: Vec::new(),
             graph: GraphViewData::new(),
             crow_texture: None,
-        };
-
-        for q in -6i32..=6i32 {
-            for r in -6i32..=6i32 {
-                if q.abs() + r.abs() < 10 {
-                    app.cell_database.insert(
-                        AxialCoordinate { q, r },
-                        VisualCellMetrics {
-                            total_hits: if q == 0 { 15 } else { 0 },
-                            is_breakpoint: (q == 2 && r == -1),
-                            address_reference: 0x7FFFFFFE0000
-                                + ((q + 6) as u64 * 0x100),
-                        },
-                    );
-                }
-            }
+            firmware_events: Vec::new(),
+            firmware_checked: None,
         }
-        app.register_states
-            .insert("RAX".to_string(), (0x000000000000004C, true));
-        app.register_states
-            .insert("RIP".to_string(), (0x7FFFFFFE0005, true));
-        app.disassembly_buffer
-            .push((0x7FFFFFFE0000, "48 31 C0".to_string(), "xor rax, rax".to_string()));
-        app.disassembly_buffer
-            .push((0x7FFFFFFE0003, "48 89 C3".to_string(), "mov rbx, rax".to_string()));
-        app
     }
 
     // ====================================================================
@@ -419,7 +414,7 @@ impl WarlockAppWorkspace {
                     Pos2::new(q2_rect.left() - 30.0, q2_rect.center().y),
                     Pos2::new(q2_rect.left() + 5.0, q2_rect.center().y),
                 ],
-                stroke: Stroke::new(1.5, Color32::from_rgb(0, 150, 255)),
+                stroke: Stroke::new(1.5_f32, Color32::from_rgb(0, 150, 255)),
                 fill: Color32::TRANSPARENT,
                 closed: false,
             }));
@@ -488,7 +483,7 @@ impl WarlockAppWorkspace {
             if cell.is_breakpoint {
                 painter.circle_stroke(
                     Pos2::new(cx, cy), glow_r,
-                    Stroke::new(1.2, COLOR_HEX_MUTATED),
+                    Stroke::new(1.2_f32, COLOR_HEX_MUTATED),
                 );
             }
 
@@ -633,7 +628,7 @@ impl WarlockAppWorkspace {
                 GraphEdgeType::FallThrough => {
                     if same_row {
                         // Straight horizontal line with → arrowhead
-                        painter.line_segment([src, dst], Stroke::new(1.0, G_EDGE_FT));
+                        painter.line_segment([src, dst], Stroke::new(1.0_f32, G_EDGE_FT));
                         let dir = (dst - src).normalized();
                         let perp = Vec2::new(-dir.y, dir.x);
                         let sz = 5.0 * g.zoom.min(1.5);
@@ -657,7 +652,7 @@ impl WarlockAppWorkspace {
                                 Pos2::new(wrap_x, dst.y),
                                 dst,
                             ],
-                            stroke: Stroke::new(1.0, G_EDGE_FT),
+                            stroke: Stroke::new(1.0_f32, G_EDGE_FT),
                             fill: Color32::TRANSPARENT, closed: false,
                         }));
                         let dir = (dst - Pos2::new(wrap_x, dst.y)).normalized();
@@ -719,7 +714,7 @@ impl WarlockAppWorkspace {
                     }));
                 }
                 GraphEdgeType::BranchNotTaken => {
-                    painter.line_segment([src, dst], Stroke::new(0.7, G_EDGE_NT));
+                    painter.line_segment([src, dst], Stroke::new(0.7_f32, G_EDGE_NT));
                 }
             }
         }
@@ -775,11 +770,11 @@ impl WarlockAppWorkspace {
             };
 
             let border = if selected {
-                Stroke::new(2.0, accent)
+                Stroke::new(2.0_f32, accent)
             } else if hovered {
-                Stroke::new(1.5, accent)
+                Stroke::new(1.5_f32, accent)
             } else {
-                Stroke::new(0.7, G_NODE_BD)
+                Stroke::new(0.7_f32, G_NODE_BD)
             };
 
             // Node rectangle (taller when hovered)
@@ -848,7 +843,7 @@ impl WarlockAppWorkspace {
                     painter.line_segment(
                         [Pos2::new(detail_tx, ry - 1.0 * g.zoom),
                          Pos2::new(nrect.right() - 8.0 * g.zoom, ry - 1.0 * g.zoom)],
-                        Stroke::new(0.5, Color32::from_rgb(45, 45, 55)),
+                        Stroke::new(0.5_f32, Color32::from_rgb(45, 45, 55)),
                     );
 
                     // Operands (up to 3 register lines)
@@ -983,7 +978,7 @@ impl WarlockAppWorkspace {
         let tl = g_s2w(rect.left_top(), center, g.pan, g.zoom);
         let br = g_s2w(rect.right_bottom(), center, g.pan, g.zoom);
         let gs = G_GRID;
-        let stroke = Stroke::new(0.5, G_GRID_C);
+        let stroke = Stroke::new(0.5_f32, G_GRID_C);
 
         let x0 = (tl.x / gs).floor() as i32;
         let x1 = (br.x / gs).ceil() as i32;
@@ -1034,7 +1029,7 @@ impl WarlockAppWorkspace {
         let hud_rect = Rect::from_min_size(Pos2::new(hx, hy), Vec2::new(hud_w, hud_h));
 
         // Panel background
-        painter.rect(hud_rect, 4.0, G_HUD_BG, Stroke::new(1.0, G_HUD_BD));
+        painter.rect(hud_rect, 4.0, G_HUD_BG, Stroke::new(1.0_f32, G_HUD_BD));
 
         // Accent line at top
         let accent = if node.is_breakpoint { G_BREAKPT }
@@ -1085,7 +1080,7 @@ impl WarlockAppWorkspace {
         // Separator
         painter.line_segment(
             [Pos2::new(tx, ty), Pos2::new(hud_rect.right() - 12.0, ty)],
-            Stroke::new(0.5, G_HUD_BD),
+            Stroke::new(0.5_f32, G_HUD_BD),
         );
         ty += 8.0;
 
@@ -1117,55 +1112,58 @@ impl WarlockAppWorkspace {
     // Telemetry (shared between views)
     // ====================================================================
     fn render_dynamic_telemetry_hud_blocks(&mut self, ui: &mut Ui) {
-        let nvram = HardwareFirmwareAnalyzer::audit_uefi_nvram();
-        let signals = HardwareFirmwareAnalyzer::detect_stealth_sideload_signals();
-        for ev in nvram.iter().chain(signals.iter()) {
-            ui.colored_label(
-                Color32::from_rgb(255, 30, 60),
-                format!("  [FIRMWARE ALERT] {:?}", ev.category),
-            );
-            ui.colored_label(
-                Color32::from_rgb(200, 200, 200),
-                format!("    {}", ev.message),
-            );
+        if self.firmware_checked.is_none_or(|at| at.elapsed() >= FIRMWARE_REFRESH) {
+            self.firmware_events = AdvancedPlatformAuditor::audit_firmware();
+            self.firmware_checked = Some(std::time::Instant::now());
+        }
+        for ev in &self.firmware_events {
+            let color = if ev.severity >= 3 {
+                Color32::from_rgb(255, 30, 60)
+            } else {
+                Color32::from_rgb(255, 190, 0)
+            };
+            ui.colored_label(color, format!("  [FIRMWARE] {}", ev.message));
         }
 
-        let matrix = IPC_STATE_MATRIX.lock().unwrap();
-        if matrix.values().any(|r| r.fallback_violation_triggered) {
-            for record in matrix.values().filter(|r| r.fallback_violation_triggered) {
+        let matrix = IPC_STATE_MATRIX.lock().unwrap_or_else(|e| e.into_inner());
+        let flagged: Vec<_> = matrix.values().filter(|r| r.fallback_violation_triggered).collect();
+        if matrix.is_empty() {
+            ui.colored_label(Color32::GRAY, "  IPC audit not running");
+        } else if flagged.is_empty() {
+            ui.colored_label(
+                Color32::GREEN,
+                format!("  IPC audit: {} processes, no channel switches", matrix.len()),
+            );
+        } else {
+            for record in flagged {
                 ui.colored_label(
                     Color32::from_rgb(255, 150, 0),
                     format!(
-                        "  [EVASION DETECTED] PID {}: {} \
-                         switched to hidden IPC channel",
-                        record.pid, record.process_name
+                        "  [IPC SWITCH] pid {} {}: D-Bus {} / pipes {}",
+                        record.pid, record.process_name, record.dbus_connections, record.unnamed_pipe_count
                     ),
                 );
-                self.render_entropy_sparkline_canvas(ui, &record.entropy_snapshots);
+                self.render_pipe_sparkline(ui, &record.pipe_history);
             }
-        } else {
-            ui.colored_label(Color32::GREEN, "  Local IPC Transport Validation Stable");
         }
     }
 
-    fn render_entropy_sparkline_canvas(&self, ui: &mut Ui, snapshots: &[u8]) {
-        let (resp, painter) =
-            ui.allocate_painter(Vec2::new(140.0, 16.0), egui::Sense::hover());
+    /// Pipe count over the last samples, scaled to the largest value.
+    fn render_pipe_sparkline(&self, ui: &mut Ui, history: &[u32]) {
+        let (resp, painter) = ui.allocate_painter(Vec2::new(140.0, 16.0), egui::Sense::hover());
         let rect = resp.rect;
-        if snapshots.len() < 2 { return; }
-        let step_x = rect.width() / (snapshots.len() - 1) as f32;
-        let pts: Vec<Pos2> = snapshots
+        if history.len() < 2 {
+            return;
+        }
+        let peak = history.iter().copied().max().unwrap_or(1).max(1) as f32;
+        let step_x = rect.width() / (history.len() - 1) as f32;
+        let pts: Vec<Pos2> = history
             .iter()
             .enumerate()
-            .map(|(i, &s)| {
-                Pos2::new(
-                    rect.left() + i as f32 * step_x,
-                    rect.bottom() - (s as f32 / 100.0) * rect.height(),
-                )
-            })
+            .map(|(i, &n)| Pos2::new(rect.left() + i as f32 * step_x, rect.bottom() - n as f32 / peak * rect.height()))
             .collect();
         for w in pts.windows(2) {
-            painter.line_segment([w[0], w[1]], Stroke::new(1.2, Color32::LIGHT_GRAY));
+            painter.line_segment([w[0], w[1]], Stroke::new(1.2_f32, Color32::LIGHT_GRAY));
         }
     }
 }
